@@ -17,7 +17,7 @@ SELECT NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'mz_worker') AS mk_wor
 \if :mk_app
   CREATE ROLE mz_app LOGIN;
 \endif
-\if :mk_worker
+\if :mk_worke
   CREATE ROLE mz_worker LOGIN;
 \endif
 ALTER ROLE mz_app    WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD :'app_pw';

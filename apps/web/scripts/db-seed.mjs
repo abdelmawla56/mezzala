@@ -52,26 +52,302 @@ const TENANTS = [
 ];
 
 const TAXONOMY_TERMS = [
-  // 14 Event terms (Pack §3.2, pages 48–50)
-  { code: "pass", kind: "event", family: "possession", label_en: "Pass", label_ar: "تمريرة", def_en: "A deliberate kick, header or throw meant for a teammate", def_ar: "ركلة أو ضربة رأس أو رمية متعمدة لزميل", pack_ref: "Pack §3.2, p. 48" },
-  { code: "shot", kind: "event", family: "attack", label_en: "Shot", label_ar: "تسديدة", def_en: "An attempt to score with a legal body part", def_ar: "محاولة لتسجيل هدف بجزء مسموح به من الجسم", pack_ref: "Pack §3.2, p. 48" },
-  { code: "own_goal", kind: "event", family: "attack", label_en: "Own Goal", label_ar: "هدف في مرماه", def_en: "The ball goes into a team's own net off one of its players", def_ar: "دخول الكرة شباك الفريق عن طريق أحد لاعبيه", pack_ref: "Pack §3.2, p. 48" },
-  { code: "carry", kind: "event", family: "possession", label_en: "Carry", label_ar: "حمل الكرة", def_en: "Controlled movement with the ball at the feet", def_ar: "التحرك بالكرة تحت السيطرة عند القدمين", pack_ref: "Pack §3.2, p. 49" },
-  { code: "take_on", kind: "event", family: "attack", label_en: "Take-on", label_ar: "مراوغة", def_en: "An attempt to beat a specific opponent while keeping the ball", def_ar: "محاولة تجاوز مدافع مع الحفاظ على الكرة", pack_ref: "Pack §3.2, p. 49" },
-  { code: "tackle", kind: "event", family: "defense", label_en: "Tackle", label_ar: "تدخل / افتكاك", def_en: "A challenge on an opponent in control of the ball", def_ar: "محاولة استخلاص الكرة من منافس مستحوذ", pack_ref: "Pack §3.2, p. 49" },
-  { code: "interception", kind: "event", family: "defense", label_en: "Interception", label_ar: "اعتراض", def_en: "Playing an opponent's pass while it travels", def_ar: "قطع مسار تمريرة المنافس أثناء تحركها", pack_ref: "Pack §3.2, p. 49" },
-  { code: "block", kind: "event", family: "defense", label_en: "Block", label_ar: "اعتراض تسديدة/عرضية", def_en: "A ball struck by an opponent hits a player in its path", def_ar: "اصطدام الكرة بمسار لاعب مدافع", pack_ref: "Pack §3.2, p. 49" },
-  { code: "clearance", kind: "event", family: "defense", label_en: "Clearance", label_ar: "تشتيت", def_en: "The ball is played away from danger with no identifiable recipient", def_ar: "إبعاد الكرة بعيداً عن منطقة الخطر دون زميل محدد", pack_ref: "Pack §3.2, p. 49" },
-  { code: "recovery", kind: "event", family: "possession", label_en: "Recovery", label_ar: "استعادة كرة تائهة", def_en: "Gaining control of a loose ball", def_ar: "استعادة السيطرة على كرة حرة", pack_ref: "Pack §3.2, p. 49" },
-  { code: "aerial_duel", kind: "event", family: "duel", label_en: "Aerial Duel", label_ar: "صراع هوائي", def_en: "Two players contest a ball in the air", def_ar: "تنافس لاعبين على كرة هوائية", pack_ref: "Pack §3.2, p. 49" },
-  { code: "foul", kind: "event", family: "discipline", label_en: "Foul", label_ar: "مخالفة", def_en: "A foul as given by the referee", def_ar: "خطأ محتسب من قبل الحكم", pack_ref: "Pack §3.2, p. 50" },
-  { code: "gk_action", kind: "event", family: "goalkeeping", label_en: "Goalkeeper Action", label_ar: "حركة حارس المرمى", def_en: "A goalkeeper's handling or sweeping action", def_ar: "تدخل أو تصدي من حارس المرمى", pack_ref: "Pack §3.2, p. 50" },
-  { code: "miscontrol", kind: "event", family: "possession", label_en: "Miscontrol", label_ar: "فقدان السيطرة", def_en: "A player in control loses the ball through their own touch", def_ar: "فقدان السيطرة على الكرة بلمسة غير دقيقة", pack_ref: "Pack §3.2, p. 50" },
+  // 14 Event terms (Pack §3.2, pages 48–50 & §6.2 p. 92)
+  {
+    code: "pass",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "outcome", type: "enum", values: ["completed", "incomplete", "out", "offside", "unknown"] },
+        { name: "intended_recipient", type: "text" },
+      ],
+      optional: [
+        { name: "height", type: "enum", values: ["ground", "low", "high"], default: "ground" },
+        { name: "body_part", type: "enum", values: ["right_foot", "left_foot", "head", "other"] },
+        { name: "restart", type: "enum", values: ["none", "throw_in", "corner", "free_kick", "goal_kick", "kick_off"], default: "none" },
+        { name: "cross", type: "boolean", default: false },
+        { name: "under_pressure_observed", type: "boolean", default: false },
+      ],
+      derived: ["receiver"],
+    },
+    label_en: "Pass",
+    label_ar: "تمريرة", // NEEDS-NATIVE-REVIEW
+    def_en: "A deliberate kick, header or throw meant for a teammate",
+    def_ar: "ركلة أو ضربة رأس أو رمية متعمدة لزميل", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 48 & §6.2, p. 92",
+  },
+  {
+    code: "shot",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "body_part", type: "enum", values: ["right_foot", "left_foot", "head", "other"] },
+        { name: "outcome", type: "enum", values: ["goal", "saved", "blocked", "off_target", "woodwork", "unknown"] },
+      ],
+      optional: [
+        { name: "restart", type: "enum", values: ["none", "penalty", "free_kick", "corner_direct"], default: "none" },
+        { name: "first_time", type: "boolean", default: false },
+        { name: "goal_y", type: "number" },
+        { name: "goal_z", type: "number" },
+      ],
+    },
+    label_en: "Shot",
+    label_ar: "تسديدة", // NEEDS-NATIVE-REVIEW
+    def_en: "An attempt to score with a legal body part",
+    def_ar: "محاولة لتسجيل هدف بجزء مسموح به من الجسم", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 48 & §6.2, p. 92",
+  },
+  {
+    code: "own_goal",
+    kind: "event",
+    fields: {
+      required: [],
+      optional: [
+        { name: "body_part", type: "enum", values: ["right_foot", "left_foot", "head", "other"] },
+      ],
+    },
+    label_en: "Own Goal",
+    label_ar: "هدف في مرماه", // NEEDS-NATIVE-REVIEW
+    def_en: "The ball goes into a team's own net off one of its players",
+    def_ar: "دخول الكرة شباك الفريق عن طريق أحد لاعبيه", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 48",
+  },
+  {
+    code: "carry",
+    kind: "event",
+    fields: {
+      required: [],
+      optional: [],
+    },
+    label_en: "Carry",
+    label_ar: "حمل الكرة", // NEEDS-NATIVE-REVIEW
+    def_en: "Controlled movement with the ball at the feet",
+    def_ar: "التحرك بالكرة تحت السيطرة عند القدمين", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49",
+  },
+  {
+    code: "take_on",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "outcome", type: "enum", values: ["success", "dispossessed", "lost_control", "foul_won", "unknown"] },
+        { name: "opponent", type: "text" },
+      ],
+      optional: [
+        { name: "ball_outcome", type: "enum", values: ["to_teammate", "to_opponent", "loose", "out", "retained", "unknown"] },
+      ],
+    },
+    label_en: "Take-on",
+    label_ar: "مراوغة", // NEEDS-NATIVE-REVIEW
+    def_en: "An attempt to beat a specific opponent while keeping the ball",
+    def_ar: "محاولة تجاوز مدافع مع الحفاظ على الكرة", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49 & §6.2, p. 92",
+  },
+  {
+    code: "tackle",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "outcome", type: "enum", values: ["won", "missed", "foul", "unknown"] },
+        { name: "opponent", type: "text" },
+        { name: "ball_outcome", type: "enum", values: ["to_teammate", "to_opponent", "loose", "out", "retained", "unknown"] },
+      ],
+      optional: [],
+    },
+    label_en: "Tackle",
+    label_ar: "تدخل / افتكاك", // NEEDS-NATIVE-REVIEW
+    def_en: "A challenge on an opponent in control of the ball",
+    def_ar: "محاولة استخلاص الكرة من منافس مستحوذ", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49 & §6.2, p. 92",
+  },
+  {
+    code: "interception",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "ball_outcome", type: "enum", values: ["to_teammate", "to_opponent", "loose", "out", "retained", "unknown"] },
+      ],
+      optional: [
+        { name: "body_part", type: "enum", values: ["right_foot", "left_foot", "head", "other"] },
+        { name: "linked_opponent_pass_id", type: "number" },
+      ],
+    },
+    label_en: "Interception",
+    label_ar: "اعتراض", // NEEDS-NATIVE-REVIEW
+    def_en: "Playing an opponent's pass while it travels",
+    def_ar: "قطع مسار تمريرة المنافس أثناء تحركها", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49 & §6.2, p. 92",
+  },
+  {
+    code: "block",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "blocked", type: "enum", values: ["shot", "pass", "cross", "unknown"] },
+        { name: "ball_outcome", type: "enum", values: ["to_teammate", "to_opponent", "loose", "out", "retained", "unknown"] },
+      ],
+      optional: [],
+    },
+    label_en: "Block",
+    label_ar: "اعتراض تسديدة/عرضية", // NEEDS-NATIVE-REVIEW
+    def_en: "A ball struck by an opponent hits a player in its path",
+    def_ar: "اصطدام الكرة بمسار لاعب مدافع", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49 & §6.2, p. 92",
+  },
+  {
+    code: "clearance",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "body_part", type: "enum", values: ["right_foot", "left_foot", "head", "other"] },
+        { name: "ball_outcome", type: "enum", values: ["to_teammate", "to_opponent", "loose", "out", "retained", "unknown"] },
+      ],
+      optional: [
+        { name: "aerial", type: "boolean", default: false },
+      ],
+    },
+    label_en: "Clearance",
+    label_ar: "تشتيت", // NEEDS-NATIVE-REVIEW
+    def_en: "The ball is played away from danger with no identifiable recipient",
+    def_ar: "إبعاد الكرة بعيداً عن منطقة الخطر دون زميل محدد", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49 & §6.2, p. 92",
+  },
+  {
+    code: "recovery",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "ball_outcome", type: "enum", values: ["retained"] },
+      ],
+      optional: [],
+    },
+    label_en: "Recovery",
+    label_ar: "استعادة كرة تائهة", // NEEDS-NATIVE-REVIEW
+    def_en: "Gaining control of a loose ball",
+    def_ar: "استعادة السيطرة على كرة حرة", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49",
+  },
+  {
+    code: "aerial_duel",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "winner", type: "text" },
+        { name: "loser", type: "text" },
+        { name: "ball_outcome", type: "enum", values: ["to_teammate", "to_opponent", "loose", "out", "retained", "unknown"] },
+      ],
+      optional: [],
+    },
+    label_en: "Aerial Duel",
+    label_ar: "صراع هوائي", // NEEDS-NATIVE-REVIEW
+    def_en: "Two players contest a ball in the air",
+    def_ar: "تنافس لاعبين على كرة هوائية", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 49 & §6.2, p. 92",
+  },
+  {
+    code: "foul",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "fouled", type: "text" },
+        { name: "card", type: "enum", values: ["none", "yellow", "second_yellow", "red", "unknown"] },
+      ],
+      optional: [
+        { name: "advantage", type: "boolean", default: false },
+        { name: "penalty_awarded", type: "boolean", default: false },
+      ],
+    },
+    label_en: "Foul",
+    label_ar: "مخالفة", // NEEDS-NATIVE-REVIEW
+    def_en: "A foul as given by the referee",
+    def_ar: "خطأ محتسب من قبل الحكم", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 50 & §6.2, p. 92",
+  },
+  {
+    code: "gk_action",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "gk_type", type: "enum", values: ["save", "claim", "punch", "smother", "sweep", "unknown"] },
+        { name: "ball_outcome", type: "enum", values: ["to_teammate", "to_opponent", "loose", "out", "retained", "unknown"] },
+      ],
+      optional: [
+        { name: "linked_opponent_shot_id", type: "number" },
+      ],
+    },
+    label_en: "Goalkeeper Action",
+    label_ar: "حركة حارس المرمى", // NEEDS-NATIVE-REVIEW
+    def_en: "A goalkeeper's handling or sweeping action",
+    def_ar: "تدخل أو تصدي من حارس المرمى", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 50 & §6.2, p. 92",
+  },
+  {
+    code: "miscontrol",
+    kind: "event",
+    fields: {
+      required: [
+        { name: "ball_outcome", type: "enum", values: ["to_opponent", "loose", "out", "unknown"] },
+      ],
+      optional: [],
+    },
+    label_en: "Miscontrol",
+    label_ar: "فقدان السيطرة", // NEEDS-NATIVE-REVIEW
+    def_en: "A player in control loses the ball through their own touch",
+    def_ar: "فقدان السيطرة على الكرة بلمسة غير دقيقة", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.2, p. 50",
+  },
 
-  // 3 Interval terms (Pack §3.3, p. 50)
-  { code: "pressure", kind: "interval", family: "defense", label_en: "Pressure", label_ar: "ضغط فردي", def_en: "One player closing down an opponent receiving or carrying the ball", def_ar: "محاصرة لاعب منافس مستحوذ على الكرة", pack_ref: "Pack §3.3, p. 50" },
-  { code: "team_press", kind: "interval", family: "defense", label_en: "Team Press", label_ar: "ضغط جماعي", def_en: "A team-level coordinated press", def_ar: "ضغط جماعي منظم من عدة لاعبين", pack_ref: "Pack §3.3, p. 50" },
-  { code: "phase", kind: "interval", family: "tactical", label_en: "Phase", label_ar: "مرحلة تكتيكية", def_en: "The team-of-interest's tactical phase from the 13-phase list", def_ar: "المرحلة التكتيكية للفريق من قائمة الـ 13 مرحلة", pack_ref: "Pack §3.3, p. 50" },
+  // 3 Interval terms (Pack §3.3, p. 50–51)
+  {
+    code: "pressure",
+    kind: "interval",
+    fields: {
+      required: [
+        { name: "actor", type: "text" },
+        { name: "target", type: "text" },
+      ],
+      optional: [],
+    },
+    label_en: "Pressure",
+    label_ar: "ضغط فردي", // NEEDS-NATIVE-REVIEW
+    def_en: "One player closing down an opponent receiving or carrying the ball",
+    def_ar: "محاصرة لاعب منافس مستحوذ على الكرة", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.3, p. 50",
+  },
+  {
+    code: "team_press",
+    kind: "interval",
+    fields: {
+      required: [],
+      close_required: [
+        { name: "outcome", type: "enum", values: ["regain", "forced_long", "broken", "foul", "stoppage", "unknown"] },
+      ],
+      optional: [],
+    },
+    label_en: "Team Press",
+    label_ar: "ضغط جماعي", // NEEDS-NATIVE-REVIEW
+    def_en: "A team-level coordinated press",
+    def_ar: "ضغط جماعي منظم من عدة لاعبين", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.3, p. 50–51",
+  },
+  {
+    code: "phase",
+    kind: "interval",
+    fields: {
+      required: [
+        { name: "phase_code", type: "enum", values: ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "P9", "P10", "P11", "P12", "P13"] },
+      ],
+      close_optional: [
+        { name: "result", type: "enum", values: ["success", "failure"] },
+      ],
+      optional: [],
+    },
+    label_en: "Phase",
+    label_ar: "مرحلة تكتيكية", // NEEDS-NATIVE-REVIEW
+    def_en: "The team-of-interest's tactical phase from the 13-phase list",
+    def_ar: "المرحلة التكتيكية للفريق من قائمة الـ 13 مرحلة", // NEEDS-NATIVE-REVIEW
+    pack_ref: "Pack §3.3, p. 51",
+  },
 ];
 
 const SEED_USERS = [
@@ -116,12 +392,12 @@ async function main() {
     let sortOrder = 1;
     for (const term of TAXONOMY_TERMS) {
       await client.query(
-        `INSERT INTO taxonomy_term (taxonomy_version_id, code, kind, family, label_en, label_ar, def_en, def_ar, sort_order)
+        `INSERT INTO taxonomy_term (taxonomy_version_id, code, kind, fields, label_en, label_ar, def_en, def_ar, sort_order)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (taxonomy_version_id, code) DO NOTHING`,
-        [taxVerId, term.code, term.kind, term.family, term.label_en, term.label_ar, term.def_en, term.def_ar, sortOrder++]
+        [taxVerId, term.code, term.kind, JSON.stringify(term.fields), term.label_en, term.label_ar, term.def_en, term.def_ar, sortOrder++]
       );
-      console.log(`   [${term.kind.toUpperCase()}] code: "${term.code}" (family: ${term.family}) — ${term.pack_ref}`);
+      console.log(`   [${term.kind.toUpperCase()}] code: "${term.code}" (fields: ${term.fields.required.length} req, ${(term.fields.optional || []).length} opt) — ${term.pack_ref}`);
     }
     console.log(`   Total taxonomy terms seeded: ${TAXONOMY_TERMS.length}`);
 

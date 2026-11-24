@@ -263,7 +263,7 @@ CREATE TABLE IF NOT EXISTS taxonomy_term (
   taxonomy_version_id int  NOT NULL REFERENCES taxonomy_version(id),
   code                text NOT NULL,
   kind                text NOT NULL CHECK (kind IN ('event','interval')),
-  family              text,
+  fields              jsonb NOT NULL DEFAULT '{}'::jsonb,
   label_en            text NOT NULL,
   label_ar            text NOT NULL,
   def_en              text NOT NULL,

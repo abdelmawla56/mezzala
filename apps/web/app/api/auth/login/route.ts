@@ -1,13 +1,65 @@
 // apps/web/app/api/auth/login/route.ts
-import pool from "../../../../lib/db.ts";
+import { signIn } from "../../../../lib/auth.ts";
+import { apiError, apiResponse } from "../../../../lib/tg/core.ts";
 
-// Magic-link login (no SSO). Rate limiting and lockout in Task 4.
+function isValidOrigin(req: Request): boolean {
+  const origin = req.headers.get("origin");
+  if (!origin) return true;
+
+  const allowedOrigin = process.env.WEB_ORIGIN || "http://localhost:3600";
+  try {
+    const originUrl = new URL(origin);
+    const allowedUrl = new URL(allowedOrigin);
+    if (originUrl.host === allowedUrl.host) return true;
+
+    const host = req.headers.get("host");
+    if (host && originUrl.host === host) return true;
+  } catch {}
+
+  return false;
+}
+
 export async function POST(req: Request) {
-  const contentType = req.headers.get("content-type") ?? "";
-  if (!contentType.includes("application/json")) {
-    return Response.json({ error: "content_type_required" }, { status: 415 });
+  // 1. Strict Origin check
+  if (!isValidOrigin(req)) {
+    return apiError("invalid_origin", 403);
   }
-  const { email } = await req.json().catch(() => ({}));
-  if (!email) return Response.json({ error: "email_required" }, { status: 400 });
-  return Response.json({ ok: true, message: "magic link sent (stub)" });
+
+  // 2. Strict Content-Type enforcement
+  const contentType = req.headers.get("content-type") || "";
+  if (!contentType.includes("application/json")) {
+    return apiError("content_type_required", 415);
+  }
+
+  // 3. Body parse
+  let body: any = {};
+  try {
+    body = await req.json();
+  } catch {
+    return apiError("invalid_request", 400, "صيغة JSON غير صحيحة");
+  }
+
+  const { email, password } = body;
+  if (!email || !password) {
+    return apiError("invalid_credentials", 400, "البريد الإلكتروني وكلمة المرور مطلوبان");
+  }
+
+  const ip =
+    req.headers.get("x-forwarded-for")?.split(",")[0].trim() ||
+    req.headers.get("x-real-ip") ||
+    "127.0.0.1";
+
+  const result = await signIn(email, password, ip);
+  if (!result.success || !result.token) {
+    return apiError(result.error || "invalid_credentials", result.status || 401);
+  }
+
+  // Cookie: mz_session, httpOnly, sameSite lax, 7-day max-age
+  const cookieVal = `mz_session=${result.token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`;
+
+  return apiResponse(
+    { ok: true, user: result.user },
+    200,
+    { "Set-Cookie": cookieVal }
+  );
 }

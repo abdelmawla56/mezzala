@@ -69,8 +69,18 @@ def test_app_role_is_not_privileged(scratch):
 
 def test_rls_report_flags_only_the_ambiguous_table(scratch):
     with psycopg.connect(scratch["url"]) as c:
+        # Full migrations have 0 UNTENANTED tables because 0008 disambiguated playlist_item
         bad = {r[0] for r in c.execute("SELECT table_name FROM mz_rls_report WHERE status = 'UNTENANTED'")}
-    assert bad == {"playlist_item"}        # two FKs to playlist: needs an explicit fk_column
+        assert bad == set()
+        # Verify that clearing fk_column flags it as ambiguous / UNTENANTED
+        c.execute("UPDATE mz_tenant_tables SET fk_column = NULL WHERE table_name = 'playlist_item'")
+        c.execute("ALTER TABLE playlist_item DROP COLUMN club_id CASCADE")
+        c.execute("SELECT mz_apply_tenant_rls()")
+        bad_after = {r[0] for r in c.execute("SELECT table_name FROM mz_rls_report WHERE status = 'UNTENANTED'")}
+        assert bad_after == {"playlist_item"}
+        # Restore fk_column and re-apply
+        c.execute("UPDATE mz_tenant_tables SET fk_column = 'playlist_id' WHERE table_name = 'playlist_item'")
+        c.execute("SELECT mz_apply_tenant_rls()")
 
 
 def test_worker_boundaries(scratch):
@@ -109,7 +119,8 @@ def test_jobs_are_tenant_scoped_for_app_global_for_worker(scratch):
 
 
 def test_migrations_roll_back_and_reapply(scratch):
-    for _ in range(5):
+    # Roll back past 0003_media_jobs (7 migrations: 0009 down to 0003) to test rollback of RLS and jobs
+    for _ in range(7):
         dbmate(scratch["url"], scratch["mdir"], "rollback")
     with psycopg.connect(scratch["url"]) as c:
         assert c.execute("SELECT to_regclass('media_job')").fetchone()[0] is None

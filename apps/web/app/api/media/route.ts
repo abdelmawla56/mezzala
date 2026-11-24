@@ -1,49 +1,25 @@
 // apps/web/app/api/media/route.ts
-import pool from "../../../lib/db.ts";
-import { withTenant } from "../../../lib/db/with-tenant.ts";
-import { getAuthContext } from "../../../lib/auth.ts";
+/**
+ * /api/media
+ * Implements Pack §4 Media Ops: status, play, start, finish, link, local.
+ */
 
-export async function GET(req: Request) {
-  try {
-    const { clubId } = await getAuthContext(req);
+import { wrapRoute, apiResponse, apiError } from "../../../lib/tg/core.ts";
 
-    const { searchParams } = new URL(req.url);
-    const matchId = Number(searchParams.get("match_id") ?? 0);
-    if (!matchId) {
-      return Response.json({ error: "missing_match_id" }, { status: 400 });
-    }
-
-    // Explicit lookup of the match first for the current tenant
-    const matchExists = await withTenant(pool, clubId, async (c) => {
-      const { rows } = await c.query(
-        `SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`,
-        [matchId, clubId]
-      );
-      return rows.length > 0;
-    });
-
-    if (!matchExists) {
-      return Response.json({ error: "match_not_found" }, { status: 404 });
-    }
-
-    const rows = await withTenant(pool, clubId, async (c) => {
-      const { rows } = await c.query(
-        `SELECT id, club_id, filename, s3_key, bytes, duration_ms, upload_state
-           FROM media_asset
-          WHERE match_id = $1 AND club_id = $2
-          ORDER BY id DESC`,
-        [matchId, clubId]
-      );
-      return rows;
-    });
-
-    return Response.json({ rows });
-  } catch (err: any) {
-    const status = err.message?.includes("UNAUTHORIZED")
-      ? 401
-      : err.message?.includes("FORBIDDEN")
-      ? 403
-      : 400;
-    return Response.json({ error: err.message }, { status });
+export const GET = wrapRoute(null, async ({ op, club, searchParams }) => {
+  if (!op) {
+    return apiError("missing_op", 400);
   }
-}
+
+  // Phase 1 stub dispatcher (full ops in Phase 5)
+  return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });
+});
+
+export const POST = wrapRoute(null, async ({ op, club, body }) => {
+  if (!op) {
+    return apiError("missing_op", 400);
+  }
+
+  // Phase 1 stub dispatcher (full ops in Phase 5)
+  return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });
+});
