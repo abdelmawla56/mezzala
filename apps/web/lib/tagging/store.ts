@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import pool from "../db.ts";
 import { withTenant, type ClubId } from "../db/with-tenant.ts";
 import type { Role } from "../tg/core.ts";
+import { derive } from "./time.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TAXONOMY_JSON_PATH = path.resolve(__dirname, "../../data/taxonomy-fields.json");
@@ -123,13 +124,41 @@ export async function getMatchDetail(clubId: ClubId, matchId: number): Promise<S
 
     const lineups = await c.query(`SELECT * FROM tg_lineup WHERE match_id = $1 AND club_id = $2 ORDER BY side, starter DESC, shirt`, [matchId, clubId]);
     const minors = await c.query(`SELECT * FROM tg_minors WHERE match_id = $1 AND club_id = $2`, [matchId, clubId]);
-    const timeline = await c.query(`SELECT * FROM tg_timeline WHERE match_id = $1 AND club_id = $2 AND withdrawn = false ORDER BY period, period_ms`, [matchId, clubId]);
+    const timeline = await c.query(
+      `SELECT * FROM tg_timeline
+        WHERE match_id = $1
+          AND club_id = $2
+          AND withdrawn = false
+          AND id NOT IN (
+            SELECT COALESCE((data->>'withdrawn_id')::bigint, 0)
+              FROM tg_timeline
+             WHERE match_id = $1 AND club_id = $2 AND withdrawn = true
+          )
+        ORDER BY period, period_ms`,
+      [matchId, clubId]
+    );
     const directions = await c.query(`SELECT * FROM tg_direction WHERE match_id = $1 AND club_id = $2 ORDER BY period`, [matchId, clubId]);
     const assets = await c.query(`SELECT * FROM media_asset WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
     const passes = await c.query(`SELECT * FROM tagging_pass WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
     const rights = await c.query(`SELECT * FROM rights_record WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
     const templates = await c.query(`SELECT * FROM tag_template WHERE club_id = $1 ORDER BY id`, [clubId]);
     const assignments = await c.query(`SELECT * FROM tg_assignment WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
+
+    const syncSet = await c.query(
+      `SELECT * FROM sync_set WHERE match_id = $1 AND club_id = $2 ORDER BY version DESC LIMIT 1`,
+      [matchId, clubId]
+    );
+    let sync = null;
+    if (syncSet.rows.length > 0) {
+      const anchors = await c.query(
+        `SELECT * FROM sync_anchor WHERE sync_set_id = $1 AND club_id = $2 ORDER BY period, video_ms ASC`,
+        [syncSet.rows[0].id, clubId]
+      );
+      sync = {
+        ...syncSet.rows[0],
+        anchors: anchors.rows,
+      };
+    }
 
     return {
       status: 200,
@@ -139,6 +168,7 @@ export async function getMatchDetail(clubId: ClubId, matchId: number): Promise<S
         minors: minors.rows,
         timeline: timeline.rows,
         directions: directions.rows,
+        sync,
         assets: assets.rows,
         passes: passes.rows,
         rights: rights.rows,
@@ -295,17 +325,12 @@ export async function getAnnotations(
 
     const res = await c.query(query, params);
 
-    // Re-derive period_ms on the fly from sync anchors
+    // Re-derive period_ms on the fly from sync anchors per Pack §4.3 (time.ts:14-20)
     const annotations = res.rows.map((row) => {
-      const derivedPeriodMs = rederivePeriodMs(
-        anchors,
-        Number(row.video_ms),
-        row.period_ms !== null ? Number(row.period_ms) : Number(row.video_ms),
-        row.period !== null ? Number(row.period) : undefined
-      );
+      const derivedPeriodMs = derive(Number(row.video_ms), anchors);
       return {
         ...row,
-        period_ms: derivedPeriodMs,
+        period_ms: derivedPeriodMs !== null ? derivedPeriodMs : (row.period_ms !== null ? Number(row.period_ms) : Number(row.video_ms)),
       };
     });
 
@@ -667,6 +692,428 @@ export async function getProfile(
           correction_rate: 0.04, // Baseline pilot tolerance (Pack §4.1)
         },
       },
+    };
+  });
+}
+
+/**
+ * ── Phase 3a: Setup Operations (Pack §4.1 Table, page 76) ──
+ * Allowed roles: qa_lead, analyst, admin
+ */
+
+async function auditLog(
+  c: any,
+  userId: number,
+  clubId: string,
+  action: string,
+  entity: string,
+  entityId: string | number
+) {
+  await c.query(
+    `INSERT INTO audit_log (user_id, club_id, action, entity, entity_id)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [userId, clubId, action, entity, String(entityId)]
+  );
+}
+
+/**
+ * match.save (TG-02): returns 409 duplicate for the same date and teams unless force is sent (store.ts:240)
+ */
+export async function saveMatch(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    match_id?: number;
+    code?: string;
+    match_date: string;
+    home_team_id: number;
+    away_team_id: number;
+    competition?: string;
+    venue?: string;
+    round?: string;
+    pitch_length_m?: number;
+    pitch_width_m?: number;
+    force?: boolean;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.match_date || !body.home_team_id || !body.away_team_id) {
+      return { status: 400, error: "invalid_request", error_ar: "تاريخ المباراة والفريقان مطلوبان" };
+    }
+
+    // 409 duplicate check unless force: true
+    if (!body.force) {
+      let dupQuery = `
+        SELECT id FROM tg_match
+         WHERE club_id = $1
+           AND match_date = $2
+           AND home_team_id = $3
+           AND away_team_id = $4
+      `;
+      const params: any[] = [clubId, body.match_date, body.home_team_id, body.away_team_id];
+      if (body.match_id) {
+        dupQuery += ` AND id <> $5`;
+        params.push(body.match_id);
+      }
+      const dup = await c.query(dupQuery, params);
+      if (dup.rows.length > 0) {
+        return {
+          status: 409,
+          error: "duplicate",
+          conflict_match_id: dup.rows[0].id,
+          error_ar: "مباراة بنفس التاريخ والفريقين موجودة بالفعل",
+        };
+      }
+    }
+
+    let matchId = body.match_id;
+    if (matchId) {
+      await c.query(
+        `UPDATE tg_match
+            SET match_date = $1, home_team_id = $2, away_team_id = $3,
+                competition = COALESCE($4, competition), venue = COALESCE($5, venue),
+                round = COALESCE($6, round)
+          WHERE id = $7 AND club_id = $8`,
+        [body.match_date, body.home_team_id, body.away_team_id, body.competition, body.venue, body.round, matchId, clubId]
+      );
+    } else {
+      const code = body.code || `MATCH_${Date.now()}`;
+      const res = await c.query(
+        `INSERT INTO tg_match (club_id, code, match_date, home_team_id, away_team_id, competition, venue, round, pitch_length_m, pitch_width_m, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'setup')
+         RETURNING id`,
+        [clubId, code, body.match_date, body.home_team_id, body.away_team_id, body.competition || "League", body.venue, body.round, body.pitch_length_m, body.pitch_width_m]
+      );
+      matchId = res.rows[0].id;
+    }
+
+    await auditLog(c, userId, clubId, "MATCH_SAVE", "tg_match", matchId!);
+    return { status: 200, data: { success: true, id: matchId!, match_id: matchId! } };
+  });
+}
+
+/**
+ * team.add (TG-02): adds a new team
+ */
+export async function addTeam(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    code: string;
+    name: string;
+    name_ar?: string;
+    is_tenant_team?: boolean;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.code || !body.name) {
+      return { status: 400, error: "invalid_request", error_ar: "رمز الفريق واسمه مطلوبان" };
+    }
+
+    const dup = await c.query(
+      `SELECT id FROM tg_team WHERE club_id = $1 AND code = $2`,
+      [clubId, body.code]
+    );
+    if (dup.rows.length > 0) {
+      return { status: 409, error: "duplicate", error_ar: "رمز الفريق مكرر بالفعل" };
+    }
+
+    const res = await c.query(
+      `INSERT INTO tg_team (club_id, code, name, name_ar, is_tenant_team)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`,
+      [clubId, body.code, body.name, body.name_ar || body.name, body.is_tenant_team || false]
+    );
+    const teamId = res.rows[0].id;
+
+    await auditLog(c, userId, clubId, "TEAM_ADD", "tg_team", teamId);
+    return { status: 200, data: { success: true, id: teamId, team_id: teamId } };
+  });
+}
+
+/**
+ * lineup.save (TG-03): expected_version, 409 on conflict (:284);
+ * returns labels_dropped when opponent labels were not stored under the minors rule (:302).
+ * Append-only on tg_lineup (only INSERT).
+ */
+export async function saveLineup(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    match_id: number;
+    side: "own" | "opp";
+    expected_version: number;
+    players: Array<{
+      shirt?: number;
+      label: string;
+      player_key: string;
+      position_code?: string;
+      starter?: boolean;
+    }>;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.match_id || !body.side || body.expected_version === undefined || !Array.isArray(body.players)) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات التشكيلة غير مكتملة" };
+    }
+
+    const matchCheck = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [body.match_id, clubId]);
+    if (matchCheck.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    // 1. Verify expected_version
+    const verRes = await c.query(
+      `SELECT COALESCE(max(version), 0) AS current_version
+         FROM tg_lineup
+        WHERE match_id = $1 AND side = $2 AND club_id = $3`,
+      [body.match_id, body.side, clubId]
+    );
+    const currentVersion = Number(verRes.rows[0].current_version);
+    if (currentVersion !== body.expected_version) {
+      return {
+        status: 409,
+        error: "conflict",
+        error_ar: "تعارض في إصدار التشكيلة (الإصدار غير متطابق)",
+      };
+    }
+
+    // 2. Check minors rule (:302)
+    let labels_dropped = false;
+    if (body.side === "opp") {
+      const minorsCheck = await c.query(
+        `SELECT status FROM tg_minors
+          WHERE match_id = $1 AND side = 'opp' AND club_id = $2
+          ORDER BY id DESC LIMIT 1`,
+        [body.match_id, clubId]
+      );
+      if (minorsCheck.rows.length > 0 && minorsCheck.rows[0].status === "present") {
+        labels_dropped = true;
+      }
+    }
+
+    const nextVersion = currentVersion + 1;
+
+    // Append-only INSERT into tg_lineup
+    for (const p of body.players) {
+      const label = labels_dropped ? `P${p.shirt ?? p.player_key}` : p.label;
+      await c.query(
+        `INSERT INTO tg_lineup (club_id, match_id, side, version, shirt, label, player_key, position_code, starter)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [clubId, body.match_id, body.side, nextVersion, p.shirt ?? null, label, p.player_key, p.position_code ?? null, p.starter ?? true]
+      );
+    }
+
+    await auditLog(c, userId, clubId, "LINEUP_SAVE", "tg_lineup", body.match_id);
+    return {
+      status: 200,
+      data: { success: true, version: nextVersion, labels_dropped },
+    };
+  });
+}
+
+/**
+ * minors.set (TG-03): declare minors status for side (append-only on tg_minors)
+ */
+export async function setMinors(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    match_id: number;
+    side: "own" | "opp";
+    status: "none" | "present" | "unknown";
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.match_id || !body.side || !["none", "present", "unknown"].includes(body.status)) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات إقرار القاصرين غير صحيحة" };
+    }
+
+    const res = await c.query(
+      `INSERT INTO tg_minors (club_id, match_id, side, status, declared_by)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`,
+      [clubId, body.match_id, body.side, body.status, userId]
+    );
+
+    await auditLog(c, userId, clubId, "MINORS_SET", "tg_minors", res.rows[0].id);
+    return { status: 200, data: { success: true, id: res.rows[0].id, status: body.status } };
+  });
+}
+
+/**
+ * timeline.add: creates timeline event (append-only)
+ */
+export async function addTimeline(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    match_id: number;
+    event_code: string;
+    period: number;
+    period_ms: number;
+    data?: any;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.match_id || !body.event_code || body.period === undefined || body.period_ms === undefined) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات الجدول الزمني غير كاملة" };
+    }
+
+    const res = await c.query(
+      `INSERT INTO tg_timeline (club_id, match_id, event_code, period, period_ms, data, withdrawn, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, false, $7)
+       RETURNING id`,
+      [clubId, body.match_id, body.event_code, body.period, body.period_ms, JSON.stringify(body.data || {}), userId]
+    );
+    const id = res.rows[0].id;
+
+    await auditLog(c, userId, clubId, "TIMELINE_ADD", "tg_timeline", id);
+    return { status: 200, data: { success: true, id, timeline_id: id } };
+  });
+}
+
+/**
+ * timeline.withdraw: withdraw writes a new row; never a delete (append-only contract)
+ */
+export async function withdrawTimeline(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    match_id: number;
+    timeline_id: number;
+    reason?: string;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.match_id || !body.timeline_id) {
+      return { status: 400, error: "invalid_request", error_ar: "معرف الحدث والمباراة مطلوبان" };
+    }
+
+    const existing = await c.query(
+      `SELECT * FROM tg_timeline WHERE id = $1 AND match_id = $2 AND club_id = $3`,
+      [body.timeline_id, body.match_id, clubId]
+    );
+    if (existing.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "الحدث غير موجود" };
+    }
+
+    const orig = existing.rows[0];
+    const withdrawData = {
+      withdrawn_id: orig.id,
+      reason: body.reason || "withdrawn",
+    };
+
+    // Append-only: INSERT a new row marking withdrawal
+    const res = await c.query(
+      `INSERT INTO tg_timeline (club_id, match_id, event_code, period, period_ms, data, withdrawn, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, true, $7)
+       RETURNING id`,
+      [clubId, orig.match_id, orig.event_code, orig.period, orig.period_ms, JSON.stringify(withdrawData), userId]
+    );
+
+    await auditLog(c, userId, clubId, "TIMELINE_WITHDRAW", "tg_timeline", res.rows[0].id);
+    return { status: 200, data: { ok: true, success: true, withdrawn: true, withdrawn_id: orig.id, withdrawal_id: res.rows[0].id } };
+  });
+}
+
+/**
+ * direction.set (TG-04): sets attack direction for period (append-only on tg_direction)
+ */
+export async function setDirection(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    match_id: number;
+    period: number;
+    attack_dir: "left_to_right" | "right_to_left";
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.match_id || !body.period || !["left_to_right", "right_to_left"].includes(body.attack_dir)) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات اتجاه الهجوم غير صالحة" };
+    }
+
+    const res = await c.query(
+      `INSERT INTO tg_direction (club_id, match_id, period, attack_dir)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id`,
+      [clubId, body.match_id, body.period, body.attack_dir]
+    );
+
+    await auditLog(c, userId, clubId, "DIRECTION_SET", "tg_direction", res.rows[0].id);
+    return { status: 200, data: { success: true, id: res.rows[0].id, attack_dir: body.attack_dir } };
+  });
+}
+
+/**
+ * sync.save (TG-05): expected_version, 409 on conflict (:398).
+ * Anchors: kickoff, period_end, resume. Immutable versions.
+ */
+export async function saveSync(
+  clubId: ClubId,
+  userId: number,
+  body: {
+    match_id: number;
+    expected_version: number;
+    anchors: Array<{
+      period: number;
+      kind: "kickoff" | "period_end" | "resume";
+      video_ms: number;
+      period_ms: number;
+    }>;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.match_id || body.expected_version === undefined || !Array.isArray(body.anchors)) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات المزامنة غير كاملة" };
+    }
+
+    const matchCheck = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [body.match_id, clubId]);
+    if (matchCheck.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    // 1. Verify expected_version
+    const verRes = await c.query(
+      `SELECT COALESCE(max(version), 0) AS current_version
+         FROM sync_set
+        WHERE match_id = $1 AND club_id = $2`,
+      [body.match_id, clubId]
+    );
+    const currentVersion = Number(verRes.rows[0].current_version);
+    if (currentVersion !== body.expected_version) {
+      return {
+        status: 409,
+        error: "conflict",
+        error_ar: "تعارض في إصدار المزامنة (الإصدار غير متطابق)",
+      };
+    }
+
+    const nextVersion = currentVersion + 1;
+
+    // Append-only: create new sync_set version
+    const ssRes = await c.query(
+      `INSERT INTO sync_set (club_id, match_id, version, created_by)
+       VALUES ($1, $2, $3, $4)
+       RETURNING id`,
+      [clubId, body.match_id, nextVersion, userId]
+    );
+    const syncSetId = ssRes.rows[0].id;
+
+    // Append anchors
+    for (const a of body.anchors) {
+      await c.query(
+        `INSERT INTO sync_anchor (club_id, sync_set_id, period, kind, video_ms, period_ms)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [clubId, syncSetId, a.period, a.kind, a.video_ms, a.period_ms]
+      );
+    }
+
+    await auditLog(c, userId, clubId, "SYNC_SAVE", "sync_set", syncSetId);
+    return {
+      status: 200,
+      data: { success: true, sync_set_id: syncSetId, version: nextVersion },
     };
   });
 }

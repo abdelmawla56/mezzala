@@ -32,6 +32,33 @@ loadEnv(envPath);
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3600";
 const ownerPool = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 2 });
 
+async function getTableCounts(client) {
+  const { rows } = await client.query(`
+    SELECT table_name
+    FROM information_schema.tables
+    WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+    ORDER BY table_name;
+  `);
+  const counts = {};
+  for (const { table_name } of rows) {
+    const res = await client.query(`SELECT count(*) FROM "${table_name}"`);
+    counts[table_name] = Number(res.rows[0].count);
+  }
+  return counts;
+}
+
+function assertCountsMatch(before, after) {
+  const diffs = [];
+  for (const table of Object.keys(before)) {
+    if (before[table] !== after[table]) {
+      diffs.push(`${table}: before=${before[table]}, after=${after[table]} (diff: ${after[table] - before[table]})`);
+    }
+  }
+  if (diffs.length > 0) {
+    throw new Error(`Database row counts differed after test run!\n  ${diffs.join("\n  ")}`);
+  }
+}
+
 async function loginAs(email, password = "Password123!") {
   const res = await fetch(`${BASE_URL}/api/auth/login`, {
     method: "POST",
@@ -47,50 +74,62 @@ async function loginAs(email, password = "Password123!") {
 async function run() {
   console.log("=== Running tagging-check.mjs (Phase 2 Real HTTP) ===");
 
-  // 1. Anonymous GET -> 401
-  const anonRes = await fetch(`${BASE_URL}/api/tagging?op=matches`);
-  if (anonRes.status !== 401) {
-    throw new Error(`Anonymous access returned ${anonRes.status}, expected 401`);
-  }
-  console.log("   [PASS] Anonymous GET /api/tagging -> 401 Unauthorized");
-
-  // 2. Log in with distinct roles
-  const annotatorCookie = await loginAs("annotator1@mezzala.test");
-  const qaLeadCookie = await loginAs("qalead@mezzala.test");
-  const analystCookie = await loginAs("analyst@mezzala.test");
-  const adminCookie = await loginAs("admin@mezzala.test");
-  const coachCookie = await loginAs("coach@mezzala.test");
-  const playerCookie = await loginAs("player@mezzala.test");
-
-  // 3. Authenticated GET without op -> 400 missing_op
-  const noOpRes = await fetch(`${BASE_URL}/api/tagging`, {
-    headers: { Cookie: annotatorCookie },
-  });
-  const noOpData = await noOpRes.json();
-  if (noOpRes.status !== 400 || noOpData.error !== "missing_op") {
-    throw new Error(`Expected 400 missing_op, got ${noOpRes.status}: ${JSON.stringify(noOpData)}`);
-  }
-  console.log("   [PASS] Authenticated GET without op -> 400 missing_op");
-
-  // 4. Role refusal check: coach and player accessing /api/tagging?op=matches -> 403
-  for (const [name, cookie] of [["Coach", coachCookie], ["Player", playerCookie]]) {
-    const refRes = await fetch(`${BASE_URL}/api/tagging?op=matches`, {
-      headers: { Cookie: cookie },
-    });
-    if (refRes.status !== 403) {
-      throw new Error(`${name} got status ${refRes.status}, expected 403`);
-    }
-    const refData = await refRes.json();
-    if (refData.error !== "forbidden" || !refData.error_ar) {
-      throw new Error(`${name} missing bilingual error payload`);
-    }
-  }
-  console.log("   [PASS] Coach and Player refused (403 Forbidden) on /api/tagging");
-
-  // 5. Setup test matches in GCLUB and TEST-000 using ownerPool
-  let gclubMatchId, gclubEmptyMatchId, test000MatchId, openPassId, blindPassId, annId;
   const ownerClient = await ownerPool.connect();
+  let countsBefore;
+  let maxAuditId;
+  let initialTokens = [];
+
   try {
+    // 0. Record pre-run table counts and tracking IDs
+    countsBefore = await getTableCounts(ownerClient);
+    const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
+    maxAuditId = Number(auditRes.rows[0].max);
+    const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
+    initialTokens = sessRes.rows.map((r) => r.token_hash);
+    console.log(`   [INFO] Pre-test table row counts recorded across ${Object.keys(countsBefore).length} tables`);
+
+    // 1. Anonymous GET -> 401
+    const anonRes = await fetch(`${BASE_URL}/api/tagging?op=matches`);
+    if (anonRes.status !== 401) {
+      throw new Error(`Anonymous access returned ${anonRes.status}, expected 401`);
+    }
+    console.log("   [PASS] Anonymous GET /api/tagging -> 401 Unauthorized");
+
+    // 2. Log in with distinct roles
+    const annotatorCookie = await loginAs("annotator1@mezzala.test");
+    const qaLeadCookie = await loginAs("qalead@mezzala.test");
+    const analystCookie = await loginAs("analyst@mezzala.test");
+    const adminCookie = await loginAs("admin@mezzala.test");
+    const coachCookie = await loginAs("coach@mezzala.test");
+    const playerCookie = await loginAs("player@mezzala.test");
+
+    // 3. Authenticated GET without op -> 400 missing_op
+    const noOpRes = await fetch(`${BASE_URL}/api/tagging`, {
+      headers: { Cookie: annotatorCookie },
+    });
+    const noOpData = await noOpRes.json();
+    if (noOpRes.status !== 400 || noOpData.error !== "missing_op") {
+      throw new Error(`Expected 400 missing_op, got ${noOpRes.status}: ${JSON.stringify(noOpData)}`);
+    }
+    console.log("   [PASS] Authenticated GET without op -> 400 missing_op");
+
+    // 4. Role refusal check: coach and player accessing /api/tagging?op=matches -> 403
+    for (const [name, cookie] of [["Coach", coachCookie], ["Player", playerCookie]]) {
+      const refRes = await fetch(`${BASE_URL}/api/tagging?op=matches`, {
+        headers: { Cookie: cookie },
+      });
+      if (refRes.status !== 403) {
+        throw new Error(`${name} got status ${refRes.status}, expected 403`);
+      }
+      const refData = await refRes.json();
+      if (refData.error !== "forbidden" || !refData.error_ar) {
+        throw new Error(`${name} missing bilingual error payload`);
+      }
+    }
+    console.log("   [PASS] Coach and Player refused (403 Forbidden) on /api/tagging");
+
+    // 5. Setup test matches in GCLUB and TEST-000 using ownerPool
+    let gclubMatchId, gclubEmptyMatchId, test000MatchId, openPassId, blindPassId, annId;
     // GCLUB Empty match
     const emptyMatch = await ownerClient.query(
       `INSERT INTO tg_match (club_id, code, match_date, competition)
@@ -148,7 +187,7 @@ async function run() {
       `INSERT INTO annotation (club_id, match_id, kind, origin, pass_id, created_by, client_op_id)
        VALUES ('GCLUB', $1, 'event', 'human', $2, $3, $4)
        RETURNING id`,
-      [gclubMatchId, openPassId, annotatorId, `http_ann_${Date.now()}`]
+      [gclubMatchId, openPassId, annotatorId, `HTTP_ANN_${Date.now()}`]
     );
     annId = ann.rows[0].id;
 
@@ -165,9 +204,6 @@ async function run() {
        RETURNING id`
     );
     test000MatchId = t000Match.rows[0].id;
-  } finally {
-    ownerClient.release();
-  }
 
   // 6. Test matches list (annotator)
   const matchesRes = await fetch(`${BASE_URL}/api/tagging?op=matches`, {
@@ -270,7 +306,62 @@ async function run() {
   console.log("   [PASS] Role boundaries verified for taggers, assignments, and progress ops");
 
   console.log("\nALL Phase 2 /api/tagging GET CHECKS PASSED!");
-  await ownerPool.end();
+  } finally {
+    console.log("\n-> Cleaning up fixtures and verifying database row count invariance...");
+    try {
+      await ownerClient.query("SET session_replication_role = replica;");
+      await ownerClient.query(`
+        DELETE FROM annotation_revision WHERE annotation_id IN (
+          SELECT id FROM annotation WHERE client_op_id ILIKE 'HTTP_%'
+        )
+      `);
+      await ownerClient.query("DELETE FROM annotation WHERE client_op_id ILIKE 'HTTP_%'");
+      await ownerClient.query(`
+        DELETE FROM sync_anchor WHERE sync_set_id IN (
+          SELECT id FROM sync_set WHERE match_id IN (
+            SELECT id FROM tg_match WHERE code LIKE 'HTTP_%'
+          )
+        )
+      `);
+      await ownerClient.query(`
+        DELETE FROM sync_set WHERE match_id IN (
+          SELECT id FROM tg_match WHERE code LIKE 'HTTP_%'
+        )
+      `);
+      await ownerClient.query(`
+        DELETE FROM tagging_pass WHERE match_id IN (
+          SELECT id FROM tg_match WHERE code LIKE 'HTTP_%'
+        )
+      `);
+      await ownerClient.query(`
+        DELETE FROM tg_assignment WHERE match_id IN (
+          SELECT id FROM tg_match WHERE code LIKE 'HTTP_%'
+        )
+      `);
+      await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'HTTP_%'");
+      await ownerClient.query("DELETE FROM tag_template WHERE name = 'HTTP Template'");
+      if (maxAuditId !== undefined) {
+        await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+      }
+      if (initialTokens.length > 0) {
+        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+      } else {
+        await ownerClient.query("DELETE FROM sessions");
+      }
+      await ownerClient.query("SET session_replication_role = DEFAULT;");
+    } catch (cleanupErr) {
+      console.error("Fixture cleanup error:", cleanupErr.message);
+    }
+
+    const countsAfter = await getTableCounts(ownerClient);
+    ownerClient.release();
+
+    if (countsBefore) {
+      assertCountsMatch(countsBefore, countsAfter);
+      console.log(`   [PASS] Table row counts before and after are identical across all ${Object.keys(countsBefore).length} tables`);
+    }
+    await ownerPool.end();
+  }
 }
 
 run().catch(async (err) => {

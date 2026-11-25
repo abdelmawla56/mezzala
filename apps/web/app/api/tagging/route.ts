@@ -22,6 +22,14 @@ import {
   getAssignments,
   getProgress,
   getProfile,
+  saveMatch,
+  addTeam,
+  saveLineup,
+  setMinors,
+  addTimeline,
+  withdrawTimeline,
+  setDirection,
+  saveSync,
 } from "../../../lib/tagging/store.ts";
 
 // Standard read roles per Pack §4.1: annotator, qa_lead, analyst, admin
@@ -215,11 +223,81 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
   }
 });
 
-export const POST = wrapRoute(null, async ({ op, club, body }) => {
+// Setup roles per Pack Table 4.1: qa_lead, analyst, admin
+const SETUP_ROLES: Role[] = ["qa_lead", "analyst", "admin"];
+
+export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
   if (!op) {
     return apiError("missing_op", 400);
   }
 
-  // Phase 1 stub dispatcher (full ops in Phase 3)
-  return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });
+  // Setup operations: roles qa_lead, analyst, admin
+  const SETUP_OPS = [
+    "match.save",
+    "team.add",
+    "lineup.save",
+    "minors.set",
+    "timeline.add",
+    "timeline.withdraw",
+    "direction.set",
+    "sync.save",
+  ];
+
+  if (SETUP_OPS.includes(op)) {
+    if (!SETUP_ROLES.includes(user.role)) {
+      return apiError("forbidden", 403);
+    }
+  }
+
+  switch (op) {
+    case "match.save": {
+      const res = await saveMatch(club, user.id, body || {});
+      if (res.error) {
+        return apiError(
+          res.error,
+          res.status,
+          res.error_ar,
+          (res as any).conflict_match_id ? { conflict_match_id: (res as any).conflict_match_id } : {}
+        );
+      }
+      return apiResponse(res.data);
+    }
+    case "team.add": {
+      const res = await addTeam(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "lineup.save": {
+      const res = await saveLineup(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "minors.set": {
+      const res = await setMinors(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "timeline.add": {
+      const res = await addTimeline(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "timeline.withdraw": {
+      const res = await withdrawTimeline(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "direction.set": {
+      const res = await setDirection(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "sync.save": {
+      const res = await saveSync(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    default:
+      return apiError("unknown_op", 400, `العملية ${op} غير معروفة`, { op, club });
+  }
 });

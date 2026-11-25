@@ -64,6 +64,33 @@ import { assertRuntimeRole, resetRoleGuardForTesting } from "../lib/db.ts";
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3600";
 const STATED_MIN_DUAL_TABLES = 25;
 
+async function getTableCounts(client) {
+  const { rows } = await client.query(`
+    SELECT table_name
+    FROM information_schema.tables
+    WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+    ORDER BY table_name;
+  `);
+  const counts = {};
+  for (const { table_name } of rows) {
+    const res = await client.query(`SELECT count(*) FROM "${table_name}"`);
+    counts[table_name] = Number(res.rows[0].count);
+  }
+  return counts;
+}
+
+function assertCountsMatch(before, after) {
+  const diffs = [];
+  for (const table of Object.keys(before)) {
+    if (before[table] !== after[table]) {
+      diffs.push(`${table}: before=${before[table]}, after=${after[table]} (diff: ${after[table] - before[table]})`);
+    }
+  }
+  if (diffs.length > 0) {
+    throw new Error(`Database row counts differed after test run!\n  ${diffs.join("\n  ")}`);
+  }
+}
+
 async function checkHttpAnonymous() {
   console.log("\n-> 1. Testing anonymous access (no cookie gives 401 across all routes)...");
   const routes = [
@@ -718,34 +745,115 @@ async function run() {
   console.log("=== MEZZALA PHASE 1 TENANT LEAK & AUTH CHECK (REAL HTTP) ===");
   console.log("===============================================================");
 
+  const ownerClient = await ownerPool.connect();
+  let countsBefore;
+  let maxAuditId;
+  let initialTokens = [];
   const t0 = performance.now();
   const results = [];
 
-  results.push(await checkHttpAnonymous());
-  results.push(await checkTimingEqualization());
-  results.push(await checkLoginLockout());
-  results.push(await checkTenantRules());
-  results.push(await checkDualTenantSeeding());
-  results.push(await checkFailClosedDirectQuery());
-  results.push(await checkRoleGuard());
-  results.push(await checkAuditLogIsolation());
+  try {
+    countsBefore = await getTableCounts(ownerClient);
+    const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
+    maxAuditId = Number(auditRes.rows[0].max);
+    const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
+    initialTokens = sessRes.rows.map((r) => r.token_hash);
+    console.log(`Pre-test table row counts recorded across ${Object.keys(countsBefore).length} tables`);
 
-  const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-  const allPassed = results.every(Boolean);
+    results.push(await checkHttpAnonymous());
+    results.push(await checkTimingEqualization());
+    results.push(await checkLoginLockout());
+    results.push(await checkTenantRules());
+    results.push(await checkDualTenantSeeding());
+    results.push(await checkFailClosedDirectQuery());
+    results.push(await checkRoleGuard());
+    results.push(await checkAuditLogIsolation());
 
-  console.log("\n===============================================================");
-  if (allPassed) {
-    console.log(`=== ALL PHASE 1 CHECKS PASSED (${elapsed}s) ===`);
-  } else {
-    console.error(`=== PHASE 1 CHECKS FAILED (${elapsed}s) ===`);
-  }
-  console.log("===============================================================");
+    const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+    const allPassed = results.every(Boolean);
 
-  await appPool.end();
-  await ownerPool.end();
+    console.log("\n===============================================================");
+    if (allPassed) {
+      console.log(`=== ALL PHASE 1 CHECKS PASSED (${elapsed}s) ===`);
+    } else {
+      console.error(`=== PHASE 1 CHECKS FAILED (${elapsed}s) ===`);
+    }
+    console.log("===============================================================");
 
-  if (!allPassed) {
-    process.exit(1);
+    if (!allPassed) {
+      process.exit(1);
+    }
+  } finally {
+    console.log("\n-> Cleaning up test fixtures and verifying database row count invariance...");
+    try {
+      await ownerClient.query("SET session_replication_role = replica;");
+      await ownerClient.query("DELETE FROM media_derivative WHERE storage_key LIKE '%/thumb_%'");
+      await ownerClient.query("DELETE FROM media_job WHERE kind = 'probe'");
+      await ownerClient.query("DELETE FROM media_exclusion WHERE reason = 'halftime'");
+      await ownerClient.query("DELETE FROM media_gap WHERE reason = 'gap'");
+      await ownerClient.query("DELETE FROM sync_anchor WHERE video_ms = 5000");
+      await ownerClient.query("DELETE FROM analysis_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+      await ownerClient.query("DELETE FROM event_snapshot WHERE content_sha256 LIKE 'sha_%'");
+      await ownerClient.query("DELETE FROM tg_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+      await ownerClient.query("DELETE FROM model_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+      await ownerClient.query("DELETE FROM match_signoff WHERE action = 'sign'");
+      await ownerClient.query("DELETE FROM counting_assignment WHERE term_code = 'pass'");
+      await ownerClient.query("DELETE FROM agreement_run WHERE matcher_version = '1.0'");
+      await ownerClient.query("DELETE FROM adjudication WHERE question = 'Question?'");
+      await ownerClient.query("DELETE FROM tg_coverage WHERE side = 'own'");
+      await ownerClient.query("DELETE FROM qa_decision WHERE decision = 'accept'");
+      await ownerClient.query("DELETE FROM annotation_revision WHERE video_ms = 10000");
+      await ownerClient.query("DELETE FROM annotation WHERE client_op_id LIKE 'client_op_%'");
+      await ownerClient.query("DELETE FROM media_asset WHERE filename = 'video.mp4'");
+      await ownerClient.query("DELETE FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+      await ownerClient.query("DELETE FROM tg_direction WHERE attack_dir = 'left_to_right'");
+      await ownerClient.query("DELETE FROM tg_timeline WHERE event_code = 'pass'");
+      await ownerClient.query("DELETE FROM tg_minors WHERE status = 'none'");
+      await ownerClient.query("DELETE FROM tg_lineup WHERE player_key = 'P9'");
+      await ownerClient.query("DELETE FROM tg_match_status WHERE status = 'setup'");
+      await ownerClient.query("DELETE FROM tagging_pass WHERE purpose = 'primary'");
+      await ownerClient.query("DELETE FROM qa_pending_signature WHERE kind = 'model_gate'");
+      await ownerClient.query("DELETE FROM playlist_comment WHERE body = 'Good play'");
+      await ownerClient.query("DELETE FROM playlist_share WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
+      await ownerClient.query("DELETE FROM playlist_item WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
+      await ownerClient.query("DELETE FROM playlist WHERE name = 'Highlights'");
+      await ownerClient.query("DELETE FROM qa_tolerance WHERE time_ms = 1500");
+      await ownerClient.query("DELETE FROM qa_sample_policy WHERE rate = 0.20");
+      await ownerClient.query("DELETE FROM ai_model_threshold WHERE threshold = 0.85");
+      await ownerClient.query("DELETE FROM ai_model_gate WHERE signer_a = 1 AND signer_b = 2");
+      await ownerClient.query("DELETE FROM ai_model WHERE name LIKE 'Detector_%'");
+      await ownerClient.query("DELETE FROM tag_template_version WHERE tag_template_id IN (SELECT id FROM tag_template WHERE name = 'Standard')");
+      await ownerClient.query("DELETE FROM tag_template WHERE name = 'Standard'");
+      await ownerClient.query("DELETE FROM rights_record WHERE purpose = 'performance_analysis'");
+      await ownerClient.query("DELETE FROM tenant_flag WHERE flag = 'player_clips'");
+      await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'");
+      await ownerClient.query("DELETE FROM tg_team WHERE code LIKE 'TEAM_LEAK_%'");
+      await ownerClient.query("DELETE FROM squad_member WHERE code LIKE 'P99_%'");
+      await ownerClient.query("DELETE FROM tg_invite WHERE email LIKE 'invite_%'");
+      await ownerClient.query("DELETE FROM login_lockout");
+      if (maxAuditId !== undefined) {
+        await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+      }
+      if (initialTokens.length > 0) {
+        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+      } else {
+        await ownerClient.query("DELETE FROM sessions");
+      }
+      await ownerClient.query("SET session_replication_role = DEFAULT;");
+    } catch (cleanupErr) {
+      console.error("Cleanup error:", cleanupErr.message);
+    }
+
+    const countsAfter = await getTableCounts(ownerClient);
+    ownerClient.release();
+
+    if (countsBefore) {
+      assertCountsMatch(countsBefore, countsAfter);
+      console.log(`   [PASS] Pre-run and post-cleanup table counts are IDENTICAL across all ${Object.keys(countsBefore).length} tables`);
+    }
+
+    await appPool.end();
+    await ownerPool.end();
   }
 }
 

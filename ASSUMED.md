@@ -54,3 +54,12 @@ Per Ground Rule 1:
 - **Pack Source:** Developer Pack §4.1 table, page 75 ("Blindness", Flow A).
 - **Observation:** The pack specifies: `a blind-pass holder cannot read other passes; model_rows refuses blind passes`.
 - **Resolution:** Both cases return HTTP 403 `forbidden` with bilingual descriptions explaining the blindness restriction.
+
+### 10. Phase 3a Setup Operations Roles & Rules
+- **Pack Source:** Developer Pack §4.1 table, pages 75–76 (`match.save`, `team.add`, `lineup.save`, `minors.set`, `timeline.add`, `timeline.withdraw`, `direction.set`, `sync.save`).
+- **Allowed Roles:** `qa_lead`, `analyst`, `admin`. All other roles receive HTTP 403 `forbidden`.
+- **Lineup Save & Minors Rule (`store.ts:302`):** When opponent minors status is declared `present` on `tg_minors`, opponent player labels are masked to `P${shirt ?? player_key}` to protect minors' privacy while satisfying the `label text NOT NULL` constraint on `tg_lineup`. The endpoint returns `{ ok: true, version: nextVersion, labels_dropped: true }`.
+- **Match Duplicate Protection:** `match.save` checks for duplicate matches matching `(match_date, home_team_id, away_team_id)` within the same tenant. If a conflict exists without `force: true`, it returns HTTP 409 `duplicate` with `conflict_match_id`. With `force: true`, the duplicate check is bypassed.
+- **Timeline Withdrawal (`timeline.withdraw`):** Per the append-only contract, withdrawals write a new record with `withdrawn = true` containing `{ withdrawn_id, reason }` in its payload JSON. Reads via `op=match&id=` filter out both withdrawn records and the original records referenced by `withdrawn_id`.
+- **Sync Sets Immutability & Versioning:** `sync.save` verifies `expected_version` against the current max version in `sync_set` (409 on conflict). Each update writes a new immutable `sync_set` row with incremented version and associated `sync_anchor` rows.
+
