@@ -34,3 +34,23 @@ Per Ground Rule 1:
 - **Pack Source:** Developer Pack §5.2 "Tenancy Rules".
 - **Observation:** The pack specifies that exactly two tenants exist (`GCLUB` and `TEST-000`), and `TEST-000` is only entered when explicitly requested by an authorized role (`admin`, `qa_lead`, `annotator`, `analyst`). The pack is silent on malformed or unrecognized tenant strings such as `garbage`.
 - **Resolution:** `tenantFor` adopts a fail-closed policy: any requested value other than `TEST-000` defaults to `GCLUB` for all roles.
+
+### 6. Workload Hours Unit on Assignments Op
+- **Pack Source:** Developer Pack §4.1 table, page 76, citing `store.ts:706`.
+- **Observation:** The pack specifies: `Assignments, workload hours (assumed unit hours, store.ts:706)`.
+- **Resolution:** Workload metrics on `assignments` and `tg_assignment` are computed and stored as decimal hours (`numeric(5,2)`).
+
+### 7. Cross-Tenant Resource Lookup Refusal Code
+- **Pack Source:** Developer Pack §4.1 table, page 75, and acceptance criteria.
+- **Observation:** The acceptance criteria specifies: "another club's id returns 404".
+- **Resolution:** Any query requesting an explicit resource ID (such as `match&id=`, `pass&id=`, or `history&ann=`) that belongs to a different tenant returns 404 `not_found` rather than 403, preventing resource enumeration across tenant boundaries.
+
+### 8. Empty-but-Valid Match Structure
+- **Pack Source:** Developer Pack §4.1 table, page 75, and acceptance criteria.
+- **Observation:** The acceptance criteria specifies: "empty-but-valid match returns 200".
+- **Resolution:** An existing match with no lineups, passes, timeline events, or directions returns HTTP 200 with initialized empty arrays (`[]`) rather than null or an error.
+
+### 9. Blind-Pass Access Refusal Payload
+- **Pack Source:** Developer Pack §4.1 table, page 75 ("Blindness", Flow A).
+- **Observation:** The pack specifies: `a blind-pass holder cannot read other passes; model_rows refuses blind passes`.
+- **Resolution:** Both cases return HTTP 403 `forbidden` with bilingual descriptions explaining the blindness restriction.
