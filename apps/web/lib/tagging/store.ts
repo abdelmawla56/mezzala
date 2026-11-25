@@ -6,11 +6,12 @@
  */
 
 import { readFileSync } from "node:fs";
+import { randomBytes, createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pool from "../db.ts";
 import { withTenant, type ClubId } from "../db/with-tenant.ts";
-import type { Role } from "../tg/core.ts";
+import { ROLES, type Role } from "../tg/core.ts";
 import { derive } from "./time.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1259,23 +1260,31 @@ export async function openPass(
 
     const isBlind = purpose === "blind_second" || !!body.blind;
 
-    const passRes = await c.query(
-      `INSERT INTO tagging_pass (club_id, match_id, user_id, purpose, blind, tag_template_version_id, media_asset_id, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 'open')
-       RETURNING *`,
-      [clubId, body.match_id, userId, purpose, isBlind, body.tag_template_version_id || null, body.media_asset_id || mediaAsset.id]
-    );
-    const pass = passRes.rows[0];
+    let pass;
+    try {
+      const passRes = await c.query(
+        `INSERT INTO tagging_pass (club_id, match_id, user_id, purpose, blind, tag_template_version_id, media_asset_id, status)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'open')
+         RETURNING *`,
+        [clubId, body.match_id, userId, purpose, isBlind, body.tag_template_version_id || null, body.media_asset_id || mediaAsset.id]
+      );
+      pass = passRes.rows[0];
+    } catch (err: any) {
+      if (err.code === "23505") {
+        return { status: 400, error: "user_has_open_pass", error_ar: "لديك وسم مفتوح بالفعل لهذه المباراة" };
+      }
+      throw err;
+    }
 
-    // Lifecycle status transition: 'tagging' on first open pass (unless already tagging or later)
+    // Lifecycle status transition: 'tagging' on open pass (if setup or in_review)
     const statusCheck = await c.query(
       "SELECT status FROM tg_match_status WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1",
       [body.match_id, clubId]
     );
-    if (statusCheck.rows.length === 0 || statusCheck.rows[0].status === "setup") {
+    if (statusCheck.rows.length === 0 || statusCheck.rows[0].status === "setup" || statusCheck.rows[0].status === "in_review") {
       await c.query(
         `INSERT INTO tg_match_status (club_id, match_id, status, reason, changed_by)
-         VALUES ($1, $2, 'tagging', 'First pass opened', $3)`,
+         VALUES ($1, $2, 'tagging', 'Pass opened', $3)`,
         [clubId, body.match_id, userId]
       );
     }
@@ -1493,14 +1502,40 @@ export async function annotate(
 
     const kind = body.kind || (termSpec?.kind === "interval" ? "interval" : "event");
 
-    // Append-only INSERT into annotation
+    // Append-only INSERT into annotation (handles simultaneous concurrency on client_op_id)
     const annRes = await c.query(
       `INSERT INTO annotation (club_id, match_id, kind, origin, pass_id, created_by, client_op_id)
        VALUES ($1, $2, $3, 'human', $4, $5, $6)
+       ON CONFLICT (client_op_id) DO NOTHING
        RETURNING id`,
       [clubId, pass.match_id, kind, pass.id, userId, body.client_op_id]
     );
-    const annId = annRes.rows[0].id;
+
+    let annId: number;
+    if (annRes.rows.length === 0) {
+      const ex = await c.query(
+        `SELECT a.id, a.client_op_id, a.match_id, a.pass_id, ar.id AS revision_id, ar.rev, ar.term_code, ar.video_ms, ar.period_ms, ar.state
+           FROM annotation a
+           JOIN annotation_revision ar ON ar.annotation_id = a.id
+          WHERE a.client_op_id = $1 AND a.club_id = $2
+          ORDER BY ar.rev DESC LIMIT 1`,
+        [body.client_op_id, clubId]
+      );
+      if (ex.rows.length > 0) {
+        return {
+          status: 200,
+          data: {
+            success: true,
+            idempotent: true,
+            annotation_id: ex.rows[0].id,
+            revision_id: ex.rows[0].revision_id,
+            period_ms: Number(ex.rows[0].period_ms),
+          },
+        };
+      }
+      return { status: 500, error: "concurrent_insert_failed", error_ar: "فشل الإدراج المتزامن" };
+    }
+    annId = annRes.rows[0].id;
 
     // Append-only INSERT into annotation_revision
     const revRes = await c.query(
@@ -1574,11 +1609,13 @@ export async function reviseAnnotation(
       return { status: 400, error: "invalid_request", error_ar: "معرف الحدث ورقم المراجعة المتوقع والسبب مطلوبان" };
     }
 
+    // Lock annotation row to serialize concurrent revisions
     const annRes = await c.query(
       `SELECT a.*, tp.user_id AS pass_owner_id, tp.status AS pass_status
          FROM annotation a
          JOIN tagging_pass tp ON tp.id = a.pass_id
-        WHERE a.id = $1 AND a.club_id = $2`,
+        WHERE a.id = $1 AND a.club_id = $2
+        FOR UPDATE`,
       [body.annotation_id, clubId]
     );
     if (annRes.rows.length === 0) {
@@ -1617,38 +1654,46 @@ export async function reviseAnnotation(
     const nextRev = latestRev.rev + 1;
     const newState = body.withdraw ? "withdrawn" : "active";
 
-    const newRevRes = await c.query(
-      `INSERT INTO annotation_revision (
-         annotation_id, rev, state, video_ms, video_end_ms, period, period_ms,
-         term_code, side, qualifiers, participants, links, context,
-         location_state, x, y, end_x, end_y, note, reason, created_by, supersedes
-       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
-       RETURNING id`,
-      [
-        ann.id,
-        nextRev,
-        newState,
-        body.video_ms !== undefined ? body.video_ms : latestRev.video_ms,
-        body.video_end_ms !== undefined ? body.video_end_ms : latestRev.video_end_ms,
-        latestRev.period,
-        latestRev.period_ms,
-        latestRev.term_code,
-        latestRev.side,
-        JSON.stringify(body.qualifiers || latestRev.qualifiers || {}),
-        JSON.stringify(body.participants || latestRev.participants || {}),
-        latestRev.links,
-        latestRev.context,
-        latestRev.location_state,
-        latestRev.x,
-        latestRev.y,
-        latestRev.end_x,
-        latestRev.end_y,
-        body.note || latestRev.note,
-        body.reason,
-        userId,
-        latestRev.id,
-      ]
-    );
+    let newRevRes;
+    try {
+      newRevRes = await c.query(
+        `INSERT INTO annotation_revision (
+           annotation_id, rev, state, video_ms, video_end_ms, period, period_ms,
+           term_code, side, qualifiers, participants, links, context,
+           location_state, x, y, end_x, end_y, note, reason, created_by, supersedes
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+         RETURNING id`,
+        [
+          ann.id,
+          nextRev,
+          newState,
+          body.video_ms !== undefined ? body.video_ms : latestRev.video_ms,
+          body.video_end_ms !== undefined ? body.video_end_ms : latestRev.video_end_ms,
+          latestRev.period,
+          latestRev.period_ms,
+          latestRev.term_code,
+          latestRev.side,
+          JSON.stringify(body.qualifiers || latestRev.qualifiers || {}),
+          JSON.stringify(body.participants || latestRev.participants || {}),
+          latestRev.links,
+          latestRev.context,
+          latestRev.location_state,
+          latestRev.x,
+          latestRev.y,
+          latestRev.end_x,
+          latestRev.end_y,
+          body.note || latestRev.note,
+          body.reason,
+          userId,
+          latestRev.id,
+        ]
+      );
+    } catch (err: any) {
+      if (err.code === "23505") {
+        return { status: 409, error: "conflict", error_ar: "تعارض في إصدار المراجعة (stale revision)" };
+      }
+      throw err;
+    }
 
     await auditLog(c, userId, clubId, body.withdraw ? "ANNOTATION_WITHDRAW" : "REVISE", "annotation_revision", newRevRes.rows[0].id);
     return {
@@ -1706,6 +1751,8 @@ export async function declareCoverage(
 /**
  * pass.submit (TG-06): Submits a pass for QA review. Refused without coverage.
  * Pass owner only, pass open.
+ * Per Pack §2.3 / lifecycle: in_review is written ONLY when the LAST OPEN pass is submitted
+ * and current status is 'tagging'.
  */
 export async function submitPass(
   clubId: ClubId,
@@ -1733,12 +1780,25 @@ export async function submitPass(
 
     await c.query("UPDATE tagging_pass SET status = 'submitted' WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
 
-    // Match status transition to 'in_review'
-    await c.query(
-      `INSERT INTO tg_match_status (club_id, match_id, status, reason, changed_by)
-       VALUES ($1, $2, 'in_review', 'Pass submitted for QA review', $3)`,
-      [clubId, pass.match_id, userId]
+    // Match status transition: write 'in_review' ONLY when the LAST OPEN pass is submitted
+    // and the current match status is 'tagging'.
+    const otherOpen = await c.query(
+      "SELECT 1 FROM tagging_pass WHERE match_id = $1 AND club_id = $2 AND status = 'open' LIMIT 1",
+      [pass.match_id, clubId]
     );
+    const statusCheck = await c.query(
+      "SELECT status FROM tg_match_status WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1",
+      [pass.match_id, clubId]
+    );
+    const currentStatus = statusCheck.rows[0]?.status;
+
+    if (otherOpen.rows.length === 0 && currentStatus === "tagging") {
+      await c.query(
+        `INSERT INTO tg_match_status (club_id, match_id, status, reason, changed_by)
+         VALUES ($1, $2, 'in_review', 'Last open pass submitted for QA review', $3)`,
+        [clubId, pass.match_id, userId]
+      );
+    }
 
     await auditLog(c, userId, clubId, "PASS_SUBMIT", "tagging_pass", body.pass_id);
     return { status: 200, data: { success: true, pass_id: body.pass_id, status: "submitted" } };
@@ -1774,5 +1834,368 @@ export async function abandonPass(
 
     await auditLog(c, userId, clubId, "PASS_ABANDON", "tagging_pass", body.pass_id);
     return { status: 200, data: { success: true, pass_id: body.pass_id, status: "abandoned" } };
+  });
+}
+
+/**
+ * ── Phase 3c Admin Operations (Pack §4.1 Table) ───────────────
+ */
+
+/**
+ * template.save (Phase 3c): expected_rev (409 on conflict), writes a new immutable tag_template_version
+ * pinned to one taxonomy version; layout JSON must only reference term codes that exist in taxonomy.
+ * Role: qa_lead
+ */
+export async function saveTemplate(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    tag_template_id?: number;
+    name?: string;
+    expected_rev: number;
+    taxonomy_version_id?: number;
+    layout_json: any;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (userRole !== "qa_lead") {
+      return { status: 403, error: "forbidden", error_ar: "حفظ القالب متاح لقائد الجودة فقط" };
+    }
+    if (body.expected_rev === undefined || !body.layout_json) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات القالب غير مكتملة" };
+    }
+
+    // 1. Validate layout JSON only references existing term codes
+    const taxData = getTaxonomyData();
+    const validTerms = new Set(Object.keys(taxData.terms || {}));
+
+    const extractTerms = (obj: any): string[] => {
+      const found: string[] = [];
+      if (!obj) return found;
+      if (typeof obj === "string") return found;
+      if (Array.isArray(obj)) {
+        for (const item of obj) found.push(...extractTerms(item));
+      } else if (typeof obj === "object") {
+        if (obj.term) found.push(String(obj.term));
+        if (obj.term_code) found.push(String(obj.term_code));
+        if (Array.isArray(obj.terms)) {
+          for (const t of obj.terms) if (typeof t === "string") found.push(t);
+        }
+        for (const k of Object.keys(obj)) {
+          if (k !== "terms" && typeof obj[k] === "object") {
+            found.push(...extractTerms(obj[k]));
+          }
+        }
+      }
+      return found;
+    };
+
+    const referencedTerms = extractTerms(body.layout_json);
+    for (const t of referencedTerms) {
+      if (!validTerms.has(t)) {
+        return {
+          status: 400,
+          error: "invalid_term_code",
+          error_ar: `المصطلح '${t}' غير معرف في نظام التصنيف المعتمد`,
+        };
+      }
+    }
+
+    // 2. Resolve template or create if needed
+    let templateId = body.tag_template_id;
+    if (!templateId) {
+      const tName = body.name || `Template_${Date.now()}`;
+      const tRes = await c.query(
+        `INSERT INTO tag_template (club_id, name) VALUES ($1, $2) RETURNING id`,
+        [clubId, tName]
+      );
+      templateId = tRes.rows[0].id;
+    } else {
+      const check = await c.query("SELECT id FROM tag_template WHERE id = $1 AND club_id = $2", [templateId, clubId]);
+      if (check.rows.length === 0) return { status: 404, error: "not_found", error_ar: "القالب غير موجود" };
+    }
+
+    // 3. Check expected_rev against max version (409 on conflict)
+    const verRes = await c.query(
+      "SELECT COALESCE(MAX(version), 0) AS cur_ver FROM tag_template_version WHERE tag_template_id = $1 AND club_id = $2",
+      [templateId, clubId]
+    );
+    const currentVer = Number(verRes.rows[0].cur_ver);
+    if (currentVer !== body.expected_rev) {
+      return { status: 409, error: "conflict", error_ar: "تعارض في إصدار القالب (expected_rev غير متطابق)" };
+    }
+
+    // 4. Resolve taxonomy_version_id
+    let taxVerId = body.taxonomy_version_id;
+    if (!taxVerId) {
+      const tvRes = await c.query("SELECT id FROM taxonomy_version ORDER BY id DESC LIMIT 1");
+      taxVerId = tvRes.rows[0]?.id || 1;
+    }
+
+    const nextVer = currentVer + 1;
+    const insertRes = await c.query(
+      `INSERT INTO tag_template_version (club_id, tag_template_id, taxonomy_version_id, version, layout_json, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id`,
+      [clubId, templateId, taxVerId, nextVer, JSON.stringify(body.layout_json), userId]
+    );
+
+    await auditLog(c, userId, clubId, "TEMPLATE_SAVE", "tag_template_version", insertRes.rows[0].id);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        tag_template_id: templateId,
+        version: nextVer,
+        version_id: insertRes.rows[0].id,
+      },
+    };
+  });
+}
+
+/**
+ * taxonomy.freeze (Phase 3c): Freezes the draft version (status frozen, who and when).
+ * Refused if already frozen (400 already_frozen). After freezing, pass.open no longer needs purpose trial.
+ * Role: qa_lead
+ */
+export async function freezeTaxonomy(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    version_id?: number;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (userRole !== "qa_lead") {
+      return { status: 403, error: "forbidden", error_ar: "تجميد التصنيف متاح لقائد الجودة فقط" };
+    }
+
+    let tv;
+    if (body.version_id) {
+      const res = await c.query("SELECT * FROM taxonomy_version WHERE id = $1", [body.version_id]);
+      if (res.rows.length === 0) return { status: 404, error: "not_found", error_ar: "إصدار التصنيف غير موجود" };
+      tv = res.rows[0];
+    } else {
+      const res = await c.query("SELECT * FROM taxonomy_version ORDER BY id DESC LIMIT 1");
+      if (res.rows.length === 0) return { status: 404, error: "not_found", error_ar: "لا يوجد إصدار تصنيف مسجل" };
+      tv = res.rows[0];
+    }
+
+    if (tv.status === "frozen") {
+      return { status: 400, error: "already_frozen", error_ar: "إصدار التصنيف مجمد بالفعل" };
+    }
+
+    const updated = await c.query(
+      `UPDATE taxonomy_version
+          SET status = 'frozen', frozen_at = NOW(), frozen_by = $1
+        WHERE id = $2
+        RETURNING *`,
+      [userId, tv.id]
+    );
+
+    await auditLog(c, userId, clubId, "TAXONOMY_FREEZE", "taxonomy_version", tv.id);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        version_id: tv.id,
+        version: tv.version,
+        status: "frozen",
+        frozen_at: updated.rows[0].frozen_at,
+      },
+    };
+  });
+}
+
+/**
+ * invite (Phase 3c): creates a tg_invite with a random token whose SHA-256 hash is stored
+ * (never the token), an expiry, a role; the token is returned once and never logged.
+ * Roles: qa_lead, admin
+ */
+export async function createInvite(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    email: string;
+    role: Role;
+    expires_in_days?: number;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!["qa_lead", "admin"].includes(userRole)) {
+      return { status: 403, error: "forbidden", error_ar: "إنشاء الدعوة متاح للمسؤول وقائد الجودة فقط" };
+    }
+    if (!body.email || !body.role || !ROLES.includes(body.role)) {
+      return { status: 400, error: "invalid_request", error_ar: "البريد الإلكتروني والدور المطلوبان غير صالحين" };
+    }
+
+    const rawToken = randomBytes(32).toString("hex");
+    const tokenHash = createHash("sha256").update(rawToken).digest("hex");
+    const days = body.expires_in_days || 7;
+
+    const res = await c.query(
+      `INSERT INTO tg_invite (club_id, email, role, token_hash, expires_at, created_by)
+       VALUES ($1, $2, $3, $4, NOW() + ($5 || ' days')::interval, $6)
+       RETURNING id, expires_at`,
+      [clubId, body.email.toLowerCase().trim(), body.role, tokenHash, String(days), userId]
+    );
+
+    await auditLog(c, userId, clubId, "INVITE_CREATE", "tg_invite", res.rows[0].id);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        id: res.rows[0].id,
+        email: body.email,
+        role: body.role,
+        token: rawToken, // returned ONCE to client
+        expires_at: res.rows[0].expires_at,
+      },
+    };
+  });
+}
+
+/**
+ * assign (Phase 3c): tg_assignment with role and workload hours (decimal hours, store.ts:706).
+ * Role: qa_lead
+ */
+export async function assignWork(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    match_id: number;
+    user_id: number;
+    role?: Role;
+    workload_hours?: number;
+    due_date?: string;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (userRole !== "qa_lead") {
+      return { status: 403, error: "forbidden", error_ar: "التعيين متاح لقائد الجودة فقط" };
+    }
+    if (!body.match_id || !body.user_id) {
+      return { status: 400, error: "invalid_request", error_ar: "معرف المباراة ومعرف المستخدم مطلوبان" };
+    }
+
+    const matchCheck = await c.query("SELECT id FROM tg_match WHERE id = $1 AND club_id = $2", [body.match_id, clubId]);
+    if (matchCheck.rows.length === 0) return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+
+    const userCheck = await c.query("SELECT id FROM users WHERE id = $1", [body.user_id]);
+    if (userCheck.rows.length === 0) return { status: 404, error: "not_found", error_ar: "المستخدم غير موجود" };
+
+    const role = body.role || "annotator";
+    const hours = body.workload_hours !== undefined ? body.workload_hours : null;
+
+    const res = await c.query(
+      `INSERT INTO tg_assignment (club_id, match_id, user_id, role, workload_hours, due_date)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       RETURNING id`,
+      [clubId, body.match_id, body.user_id, role, hours, body.due_date || null]
+    );
+
+    await auditLog(c, userId, clubId, "ASSIGN", "tg_assignment", res.rows[0].id);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        id: res.rows[0].id,
+        match_id: body.match_id,
+        user_id: body.user_id,
+        role,
+        workload_hours: hours,
+      },
+    };
+  });
+}
+
+/**
+ * unassign (Phase 3c): removes tg_assignment.
+ * (Checked migration: tg_assignment is mutable, not in the 26 append-only tables).
+ * Role: qa_lead
+ */
+export async function unassignWork(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    assignment_id?: number;
+    match_id?: number;
+    user_id?: number;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (userRole !== "qa_lead") {
+      return { status: 403, error: "forbidden", error_ar: "إلغاء التعيين متاح لقائد الجودة فقط" };
+    }
+    if (!body.assignment_id && (!body.match_id || !body.user_id)) {
+      return { status: 400, error: "invalid_request", error_ar: "معرف التعيين أو معرف المباراة والمستخدم مطلوبان" };
+    }
+
+    let delRes;
+    if (body.assignment_id) {
+      delRes = await c.query("DELETE FROM tg_assignment WHERE id = $1 AND club_id = $2 RETURNING id", [body.assignment_id, clubId]);
+    } else {
+      delRes = await c.query("DELETE FROM tg_assignment WHERE match_id = $1 AND user_id = $2 AND club_id = $3 RETURNING id", [
+        body.match_id,
+        body.user_id,
+        clubId,
+      ]);
+    }
+
+    if (delRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "التعيين غير موجود" };
+    }
+
+    await auditLog(c, userId, clubId, "UNASSIGN", "tg_assignment", delRes.rows[0].id);
+    return { status: 200, data: { success: true, unassigned: true, id: delRes.rows[0].id } };
+  });
+}
+
+/**
+ * profile.note (Phase 3c): Note on a tagger profile.
+ * Role: qa_lead
+ */
+export async function setProfileNote(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    user_id: number;
+    note: string;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (userRole !== "qa_lead") {
+      return { status: 403, error: "forbidden", error_ar: "إضافة ملاحظة على الملف الشخصي متاحة لقائد الجودة فقط" };
+    }
+    if (!body.user_id || body.note === undefined) {
+      return { status: 400, error: "invalid_request", error_ar: "معرف المستخدم والملاحظة مطلوبان" };
+    }
+
+    const userCheck = await c.query("SELECT id FROM users WHERE id = $1", [body.user_id]);
+    if (userCheck.rows.length === 0) return { status: 404, error: "not_found", error_ar: "المستخدم غير موجود" };
+
+    const res = await c.query(
+      `INSERT INTO tagger_profile (user_id, notes)
+       VALUES ($1, $2)
+       ON CONFLICT (user_id) DO UPDATE SET notes = EXCLUDED.notes
+       RETURNING id, user_id, notes`,
+      [body.user_id, body.note]
+    );
+
+    await auditLog(c, userId, clubId, "PROFILE_NOTE", "tagger_profile", res.rows[0].id);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        user_id: body.user_id,
+        notes: res.rows[0].notes,
+      },
+    };
   });
 }

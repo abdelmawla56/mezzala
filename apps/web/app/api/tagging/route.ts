@@ -36,6 +36,12 @@ import {
   declareCoverage,
   submitPass,
   abandonPass,
+  saveTemplate,
+  freezeTaxonomy,
+  createInvite,
+  assignWork,
+  unassignWork,
+  setProfileNote,
 } from "../../../lib/tagging/store.ts";
 
 // Standard read roles per Pack §4.1: annotator, qa_lead, analyst, admin
@@ -237,7 +243,7 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     return apiError("missing_op", 400);
   }
 
-  // Setup operations: roles qa_lead, analyst, admin
+  // Setup operations per Pack Table 4.1: qa_lead, analyst, admin
   const SETUP_OPS = [
     "match.save",
     "team.add",
@@ -248,9 +254,32 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     "direction.set",
     "sync.save",
   ];
-
   if (SETUP_OPS.includes(op)) {
-    if (!SETUP_ROLES.includes(user.role)) {
+    if (!["qa_lead", "analyst", "admin"].includes(user.role)) {
+      return apiError("forbidden", 403);
+    }
+  }
+
+  // Pass flow operations per Pack Table 4.1: annotator, qa_lead, analyst
+  const PASS_FLOW_OPS = ["pass.open", "annotate", "revise", "coverage.declare", "pass.submit", "pass.abandon"];
+  if (PASS_FLOW_OPS.includes(op)) {
+    if (!["annotator", "qa_lead", "analyst"].includes(user.role)) {
+      return apiError("forbidden", 403);
+    }
+  }
+
+  // Admin/QA operations per Pack Table 4.1:
+  // template.save, taxonomy.freeze, assign, unassign, profile.note -> qa_lead only
+  const QA_LEAD_OPS = ["template.save", "taxonomy.freeze", "assign", "unassign", "profile.note"];
+  if (QA_LEAD_OPS.includes(op)) {
+    if (user.role !== "qa_lead") {
+      return apiError("forbidden", 403);
+    }
+  }
+
+  // invite -> qa_lead, admin
+  if (op === "invite") {
+    if (!["qa_lead", "admin"].includes(user.role)) {
       return apiError("forbidden", 403);
     }
   }
@@ -331,6 +360,37 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     }
     case "pass.abandon": {
       const res = await abandonPass(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    // ── Phase 3c Admin Operations ────────────────────────────────
+    case "template.save": {
+      const res = await saveTemplate(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "taxonomy.freeze": {
+      const res = await freezeTaxonomy(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "invite": {
+      const res = await createInvite(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "assign": {
+      const res = await assignWork(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "unassign": {
+      const res = await unassignWork(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "profile.note": {
+      const res = await setProfileNote(club, user.id, user.role, body || {});
       if (res.error) return apiError(res.error, res.status, res.error_ar);
       return apiResponse(res.data);
     }

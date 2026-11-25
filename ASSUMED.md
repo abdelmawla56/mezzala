@@ -71,12 +71,40 @@ Per Ground Rule 1:
 - **Sync Sets Immutability & Versioning:** `sync.save` verifies `expected_version` against the current max version in `sync_set` (409 on conflict). Each update writes a new immutable `sync_set` row with incremented version and associated `sync_anchor` rows.
 
 ### 11. Match Lifecycle & Status Transitions (`tg_match_status` and `match_signoff`)
-- **Pack Source:** Developer Pack §2.3, §4.1 table, pages 75–77.
+- **Pack Source:** Developer Pack §2.3 "Match lifecycle (tg_match_status plus match_signoff)", §4.1 table, pages 75–77.
 - **Lifecycle Statuses & Writing Points:**
   - `'setup'`: Written to `tg_match_status` upon initial match creation via `match.save`.
-  - `'tagging'`: Written to `tg_match_status` upon the opening of the first tagging pass via `pass.open`.
-  - `'in_review'`: Written to `tg_match_status` upon submission of a pass via `pass.submit`.
+  - `'tagging'`: Written to `tg_match_status` upon the opening of a pass via `pass.open` (when match is in `'setup'` or `'in_review'`).
+  - `'in_review'`: Written to `tg_match_status` upon submission of the **LAST OPEN pass** on the match via `pass.submit`, provided current match status is `'tagging'`. When other passes remain open, match status stays in `'tagging'`.
   - `'signed'`: Written to `match_signoff` and `tg_match_status` by `qa_lead` upon signing off the match.
   - `'reopened'`: Written to `match_signoff` and `tg_match_status` by `qa_lead` when reopening a signed match.
+- **Last Open Pass Abandonment (ASSUMED):**
+  - The pack is silent on match status when the last open pass is abandoned via `pass.abandon`.
+  - Assumption: The match status remains `'tagging'` (rather than regressing or failing), allowing a replacement or subsequent pass to be opened.
+- **Pass Opened After `in_review` (ASSUMED):**
+  - The pack is silent on whether opening a new pass is permitted once a match reaches `'in_review'`.
+  - Assumption: Opening a pass on a match whose current status is `'in_review'` transitions the match status back to `'tagging'` until all passes are submitted.
+- **Phase 4 Sign-Off Checklist (Pack §2.3 / §4.1):**
+  - **Blocking Items (Must all be satisfied before `match_signoff` with action `sign`):**
+    1. `passes_submitted`: All passes on the match must be in `'submitted'` status (no passes in `'open'`).
+    2. `coverage_declared`: Coverage must be declared for the pass.
+    3. `counting_assigned`: Spot-check counting assignments must be assigned and completed.
+    4. `queue_empty`: Media worker queue jobs for match assets must be completed.
+    5. `adjudications_closed`: All open adjudications on the match must be resolved.
+    6. `sampling_policy`: An active two-signer `qa_sample_policy` must exist.
+  - **Non-Blocking Items:**
+    1. `minors_declared`: Minors status is tracked and enforced during lineup save, but its presence is non-blocking at final match sign-off.
 - **Append-Only Immutability:** Each status transition inserts a new record into `tg_match_status` with `created_at = NOW()`. Current match status is resolved as the latest record ordered by `id DESC`.
+
+### 12. Phase 3c Admin Operations Roles & Rules
+- **Pack Source:** Developer Pack Table 4.1.
+- **Operations & Roles:**
+  - `template.save`: Allowed role: `qa_lead`. Requires `expected_rev` (409 on conflict), validates that layout JSON only references valid taxonomy terms (from `taxonomy-fields.json` / `taxonomy_term`), and appends to `tag_template_version`.
+  - `taxonomy.freeze`: Allowed role: `qa_lead`. Freezes the draft taxonomy version (`status = 'frozen'`, `frozen_by`, `frozen_at`). Refused with 400 `already_frozen` if already frozen. After freezing, `pass.open` with `purpose: 'primary'` no longer requires trial mode.
+  - `invite`: Allowed roles: `qa_lead`, `admin`. Generates a 32-byte cryptographically secure random token, stores its SHA-256 hash in `tg_invite` with expiry and role, and returns the raw token once in the HTTP response. The raw token is NEVER logged or stored in plaintext.
+  - `assign` / `unassign`: Allowed role: `qa_lead`.
+    - `assign`: Records assignment in `tg_assignment` with `role` and `workload_hours` (`numeric(5,2)` decimal hours per pack note).
+    - `unassign`: Removes assignment record. As confirmed from migration `0001_pack_baseline.sql` and PostgreSQL triggers, `tg_assignment` is mutable (not one of the 26 append-only tables), so `unassign` deletes the row.
+  - `profile.note`: Allowed role: `qa_lead`. Upserts notes on tagger profile into `tagger_profile` (exempt under DEBT T2).
+
 
