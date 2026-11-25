@@ -30,6 +30,12 @@ import {
   withdrawTimeline,
   setDirection,
   saveSync,
+  openPass,
+  annotate,
+  reviseAnnotation,
+  declareCoverage,
+  submitPass,
+  abandonPass,
 } from "../../../lib/tagging/store.ts";
 
 // Standard read roles per Pack §4.1: annotator, qa_lead, analyst, admin
@@ -294,6 +300,37 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     }
     case "sync.save": {
       const res = await saveSync(club, user.id, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    // ── Phase 3b Pass Flow Operations ────────────────────────────
+    case "pass.open": {
+      const res = await openPass(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "annotate": {
+      const res = await annotate(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "revise": {
+      const res = await reviseAnnotation(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "coverage.declare": {
+      const res = await declareCoverage(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "pass.submit": {
+      const res = await submitPass(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "pass.abandon": {
+      const res = await abandonPass(club, user.id, user.role, body || {});
       if (res.error) return apiError(res.error, res.status, res.error_ar);
       return apiResponse(res.data);
     }

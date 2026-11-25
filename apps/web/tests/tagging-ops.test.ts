@@ -642,52 +642,141 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
       expect(save3.status).toBe(200);
     });
 
-    it("lineup.save sets labels_dropped: true when opponent minors are present", async () => {
+    it("lineup.save minors rule: drops opponent labels for present, unknown, and undeclared; preserves for none and own-side", async () => {
       const qaToken = roleTokens["qa_lead"];
 
-      // 1. Mark opponent minors as present
-      const minorsRes = await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+      // Setup a dedicated match for minors testing
+      const newMatchRes = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
         body: JSON.stringify({
-          match_id: gclubMatchId,
-          side: "opp",
-          status: "present",
+          code: `MINORS_TEST_${Date.now()}`,
+          match_date: "2026-11-25",
+          competition: "Youth Cup",
+          home_team_id: 1,
+          away_team_id: 2,
+          force: true,
         }),
       }));
-      expect(minorsRes.status).toBe(200);
+      expect(newMatchRes.status).toBe(200);
+      const testMatch = await newMatchRes.json();
+      const mId = testMatch.id;
 
-      // 2. Save opponent lineup with names/labels
-      const lineupRes = await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+      // 1. State: Undeclared minors on opp -> labels dropped
+      const undeclaredRes = await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
         body: JSON.stringify({
-          match_id: gclubMatchId,
+          match_id: mId,
           side: "opp",
           expected_version: 0,
-          players: [
-            { shirt: 7, label: "Minor Star", player_key: "OPP_7" },
-            { shirt: 9, label: "Young Striker", player_key: "OPP_9" },
-          ],
+          players: [{ shirt: 11, label: "Undeclared Opp Player", player_key: "OPP_11" }],
         }),
       }));
-      expect(lineupRes.status).toBe(200);
-      const lineupData = await lineupRes.json();
-      expect(lineupData.labels_dropped).toBe(true);
-
-      // 3. Verify in database that labels were masked
-      const dbRows = await withTenant(pool, "GCLUB", async (c) =>
-        c.query("SELECT shirt, label FROM tg_lineup WHERE match_id = $1 AND side = 'opp' ORDER BY shirt ASC", [gclubMatchId])
+      expect(undeclaredRes.status).toBe(200);
+      const undeclaredData = await undeclaredRes.json();
+      expect(undeclaredData.labels_dropped).toBe(true);
+      const undeclaredDb = await withTenant(pool, "GCLUB", (c) =>
+        c.query("SELECT label FROM tg_lineup WHERE match_id = $1 AND side = 'opp' AND shirt = 11", [mId])
       );
-      expect(dbRows.rows.length).toBe(2);
-      expect(dbRows.rows[0].label).toBe("P7");
-      expect(dbRows.rows[1].label).toBe("P9");
+      expect(undeclaredDb.rows[0].label).toBe("P11");
+
+      // 2. State: Opponent minors set to 'unknown' -> labels dropped
+      await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({ match_id: mId, side: "opp", status: "unknown" }),
+      }));
+      const unknownRes = await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: mId,
+          side: "opp",
+          expected_version: 1,
+          players: [{ shirt: 10, label: "Unknown Minors Star", player_key: "OPP_10" }],
+        }),
+      }));
+      expect(unknownRes.status).toBe(200);
+      const unknownData = await unknownRes.json();
+      expect(unknownData.labels_dropped).toBe(true);
+      const unknownDb = await withTenant(pool, "GCLUB", (c) =>
+        c.query("SELECT label FROM tg_lineup WHERE match_id = $1 AND side = 'opp' AND shirt = 10", [mId])
+      );
+      expect(unknownDb.rows[0].label).toBe("P10");
+
+      // 3. State: Opponent minors set to 'present' -> labels dropped
+      await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({ match_id: mId, side: "opp", status: "present" }),
+      }));
+      const presentRes = await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: mId,
+          side: "opp",
+          expected_version: 2,
+          players: [{ shirt: 9, label: "Minor Striker", player_key: "OPP_9" }],
+        }),
+      }));
+      expect(presentRes.status).toBe(200);
+      const presentData = await presentRes.json();
+      expect(presentData.labels_dropped).toBe(true);
+      const presentDb = await withTenant(pool, "GCLUB", (c) =>
+        c.query("SELECT label FROM tg_lineup WHERE match_id = $1 AND side = 'opp' AND shirt = 9", [mId])
+      );
+      expect(presentDb.rows[0].label).toBe("P9");
+
+      // 4. State: Opponent minors set to 'none' -> labels preserved (labels_dropped: false)
+      await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({ match_id: mId, side: "opp", status: "none" }),
+      }));
+      const noneRes = await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: mId,
+          side: "opp",
+          expected_version: 3,
+          players: [{ shirt: 8, label: "Senior Adult Pro", player_key: "OPP_8" }],
+        }),
+      }));
+      expect(noneRes.status).toBe(200);
+      const noneData = await noneRes.json();
+      expect(noneData.labels_dropped).toBe(false);
+      const noneDb = await withTenant(pool, "GCLUB", (c) =>
+        c.query("SELECT label FROM tg_lineup WHERE match_id = $1 AND side = 'opp' AND shirt = 8", [mId])
+      );
+      expect(noneDb.rows[0].label).toBe("Senior Adult Pro");
+
+      // 5. Own-side lineup: labels always preserved regardless of minors
+      const ownRes = await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: mId,
+          side: "own",
+          expected_version: 0,
+          players: [{ shirt: 10, label: "Our Own Captain", player_key: "OWN_10" }],
+        }),
+      }));
+      expect(ownRes.status).toBe(200);
+      const ownData = await ownRes.json();
+      expect(ownData.labels_dropped).toBe(false);
+      const ownDb = await withTenant(pool, "GCLUB", (c) =>
+        c.query("SELECT label FROM tg_lineup WHERE match_id = $1 AND side = 'own' AND shirt = 10", [mId])
+      );
+      expect(ownDb.rows[0].label).toBe("Our Own Captain");
     });
 
-    it("timeline.withdraw appends a withdrawal record and hides event from reads", async () => {
+    it("timeline.withdraw appends a withdrawal record; reads exclude BOTH rows while both remain in database", async () => {
       const analystToken = roleTokens["analyst"];
 
-      // 1. Add timeline event
+      // 1. Add timeline event E
       const addRes = await POST(new Request("http://localhost:3600/api/tagging?op=timeline.add", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: `mz_session=${analystToken}` },
@@ -702,37 +791,56 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
       }));
       expect(addRes.status).toBe(200);
       const addedItem = await addRes.json();
-      expect(addedItem.id).toBeDefined();
+      const eventEId = addedItem.id;
+      expect(eventEId).toBeDefined();
 
-      // 2. Read match and verify event is in timeline
+      // 2. Read match and verify event E is in timeline
       const matchBefore = await GET(new Request(`http://localhost:3600/api/tagging?op=match&id=${gclubMatchId}`, {
         headers: { Cookie: `mz_session=${analystToken}` },
       }));
       const matchBeforeData = await matchBefore.json();
-      const foundInTimeline = matchBeforeData.timeline.find((t: any) => t.id === addedItem.id);
+      const foundInTimeline = matchBeforeData.timeline.find((t: any) => t.id === eventEId);
       expect(foundInTimeline).toBeDefined();
 
-      // 3. Withdraw event
+      // 3. Withdraw event E
       const withdrawRes = await POST(new Request("http://localhost:3600/api/tagging?op=timeline.withdraw", {
         method: "POST",
         headers: { "Content-Type": "application/json", Cookie: `mz_session=${analystToken}` },
         body: JSON.stringify({
           match_id: gclubMatchId,
-          timeline_id: addedItem.id,
+          timeline_id: eventEId,
+          reason: "VAR overturned goal",
         }),
       }));
       expect(withdrawRes.status).toBe(200);
       const withdrawData = await withdrawRes.json();
       expect(withdrawData.ok).toBe(true);
-      expect(withdrawData.withdrawn_id).toBe(addedItem.id);
+      expect(withdrawData.withdrawn_id).toBe(eventEId);
+      const withdrawalRowId = withdrawData.withdrawal_row_id;
+      expect(withdrawalRowId).toBeDefined();
 
-      // 4. Read match again: event must be excluded from timeline
+      // 4. Prove both rows remain physically in PostgreSQL database
+      const dbRows = await withTenant(pool, "GCLUB", (c) =>
+        c.query("SELECT id, withdrawn, data FROM tg_timeline WHERE id IN ($1, $2) ORDER BY id ASC", [
+          eventEId,
+          withdrawalRowId,
+        ])
+      );
+      expect(dbRows.rows.length).toBe(2);
+      expect(dbRows.rows[0].id).toBe(eventEId);
+      expect(dbRows.rows[1].id).toBe(withdrawalRowId);
+      expect(dbRows.rows[1].withdrawn).toBe(true);
+      expect(dbRows.rows[1].data.withdrawn_id).toBe(eventEId);
+
+      // 5. Read match via GET op=match&id=: BOTH event E and withdrawal row are excluded
       const matchAfter = await GET(new Request(`http://localhost:3600/api/tagging?op=match&id=${gclubMatchId}`, {
         headers: { Cookie: `mz_session=${analystToken}` },
       }));
       const matchAfterData = await matchAfter.json();
-      const foundAfter = matchAfterData.timeline.find((t: any) => t.id === addedItem.id);
-      expect(foundAfter).toBeUndefined();
+      const foundE = matchAfterData.timeline.find((t: any) => t.id === eventEId);
+      const foundW = matchAfterData.timeline.find((t: any) => t.id === withdrawalRowId);
+      expect(foundE).toBeUndefined();
+      expect(foundW).toBeUndefined();
     });
   });
 
@@ -853,4 +961,1012 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
       expect(detail.sync.anchors.length).toBe(2);
     });
   });
+
+  // ── 9. Phase 3b: Pass Flow Operations (Pack §2.3, §4.1, TG-01, TG-06) ──
+  describe("Phase 3b: Pass Flow Operations (Pack §2.3, §4.1, TG-01, TG-06)", () => {
+    let p3bMatchId: number;
+    let p3bSyncSetId: number;
+    let p3bMediaId: number;
+    let p3bPassId: number;
+
+    beforeAll(async () => {
+      const qaToken = roleTokens["qa_lead"];
+      const annotatorToken = roleTokens["annotator"];
+
+      // Ensure a frozen taxonomy exists for non-trial passes
+      await pool.query(`UPDATE taxonomy_version SET status = 'frozen', frozen_at = NOW() WHERE id = 1`);
+
+      // 1. Create dedicated match for Phase 3b
+      const matchRes = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          code: `P3B_MATCH_${Date.now()}`,
+          match_date: `2026-12-${Math.floor(Math.random() * 20 + 1)}`,
+          competition: "Phase 3b League",
+          home_team_id: 1,
+          away_team_id: 2,
+          force: true,
+        }),
+      }));
+      const mData = await matchRes.json();
+      p3bMatchId = mData.id;
+
+      // 2. Set minors for both sides (none)
+      await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({ match_id: p3bMatchId, side: "own", status: "none" }),
+      }));
+      await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({ match_id: p3bMatchId, side: "opp", status: "none" }),
+      }));
+
+      // 3. Save lineups: own (starters 1, 10, sub 14) and opp (starter 9)
+      await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: p3bMatchId,
+          side: "own",
+          expected_version: 0,
+          players: [
+            { shirt: 1, label: "Keeper", player_key: "OWN_1", starter: true },
+            { shirt: 10, label: "Midfielder", player_key: "OWN_10", starter: true },
+            { shirt: 14, label: "Substitute", player_key: "OWN_14", starter: false },
+          ],
+        }),
+      }));
+      await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: p3bMatchId,
+          side: "opp",
+          expected_version: 0,
+          players: [{ shirt: 9, label: "Opp Striker", player_key: "OPP_9", starter: true }],
+        }),
+      }));
+
+      // 4. Add media asset with duration 5,400,000 ms (90 mins)
+      await withTenant(pool, "GCLUB", async (c) => {
+        const rights = await c.query(
+          `INSERT INTO rights_record (club_id, match_id, source, purpose)
+           VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
+          [p3bMatchId]
+        );
+        const media = await c.query(
+          `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
+           VALUES ('GCLUB', $1, 'original', 'p3b_match.mp4', $2, 5400000) RETURNING id`,
+          [p3bMatchId, rights.rows[0].id]
+        );
+        p3bMediaId = media.rows[0].id;
+      });
+
+      // 5. Save sync set with period 1 kickoff at video_ms: 60000 (period_ms: 0)
+      const syncRes = await POST(new Request("http://localhost:3600/api/tagging?op=sync.save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: p3bMatchId,
+          expected_version: 0,
+          anchors: [
+            { period: 1, kind: "kickoff", video_ms: 60000, period_ms: 0 },
+            { period: 1, kind: "period_end", video_ms: 2760000, period_ms: 2700000 },
+          ],
+        }),
+      }));
+      const sData = await syncRes.json();
+      p3bSyncSetId = sData.sync_set_id;
+
+      // Add a media exclusion window: [300000, 360000] (VAR review replay)
+      await withTenant(pool, "GCLUB", async (c) => {
+        await c.query(
+          `INSERT INTO media_exclusion (club_id, sync_set_id, start_video_ms, end_video_ms, reason)
+           VALUES ('GCLUB', $1, 300000, 360000, 'VAR delay')`,
+          [p3bSyncSetId]
+        );
+      });
+
+      // Add substitution to timeline at video_ms = 120000: player 10 off, player 14 on
+      await POST(new Request("http://localhost:3600/api/tagging?op=timeline.add", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+        body: JSON.stringify({
+          match_id: p3bMatchId,
+          event_code: "substitution",
+          period: 1,
+          period_ms: 60000,
+          video_ms: 120000,
+          data: { player_off: "OWN_10", player_on: "OWN_14" },
+        }),
+      }));
+    });
+
+    // ── 9.1 pass.open Precondition Chain Refusals ──────────────────
+    describe("pass.open Precondition Chain (Pack §2.3)", () => {
+      it("refuses unauthorized roles (403 forbidden)", async () => {
+        const coachToken = roleTokens["coach"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${coachToken}` },
+          body: JSON.stringify({ match_id: p3bMatchId, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(403);
+      });
+
+      it("refuses if match is already signed (400 match_signed)", async () => {
+        const qaToken = roleTokens["qa_lead"];
+        // Create match and sign it off
+        const m = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            code: `SIGNED_MATCH_${Date.now()}`,
+            match_date: "2026-11-20",
+            competition: "Cup",
+            home_team_id: 1,
+            away_team_id: 2,
+            force: true,
+          }),
+        }));
+        const signedMatch = await m.json();
+        await withTenant(pool, "GCLUB", (c) =>
+          c.query(
+            `INSERT INTO match_signoff (club_id, match_id, action, signed_by)
+             VALUES ('GCLUB', $1, 'sign', $2)`,
+            [signedMatch.id, userIds["qa_lead"]]
+          )
+        );
+
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: signedMatch.id, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("match_signed");
+      });
+
+      it("refuses if taxonomy is not frozen and purpose is not trial (400 taxonomy_not_frozen)", async () => {
+        const qaToken = roleTokens["qa_lead"];
+        // Temporarily set taxonomy to draft
+        await pool.query(`UPDATE taxonomy_version SET status = 'draft' WHERE id = 1`);
+
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: p3bMatchId, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("taxonomy_not_frozen");
+
+        // Restore taxonomy to frozen
+        await pool.query(`UPDATE taxonomy_version SET status = 'frozen' WHERE id = 1`);
+      });
+
+      it("refuses if minors are undeclared for either side (400 minors_undeclared)", async () => {
+        const qaToken = roleTokens["qa_lead"];
+        const m = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            code: `MINORS_MISSING_${Date.now()}`,
+            match_date: "2026-11-20",
+            competition: "Cup",
+            home_team_id: 1,
+            away_team_id: 2,
+            force: true,
+          }),
+        }));
+        const matchData = await m.json();
+
+        // Declare only own side
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, side: "own", status: "none" }),
+        }));
+
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("minors_undeclared");
+      });
+
+      it("refuses if own lineup has not been saved (400 lineup_missing)", async () => {
+        const qaToken = roleTokens["qa_lead"];
+        const m = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            code: `LINEUP_MISSING_${Date.now()}`,
+            match_date: "2026-11-20",
+            competition: "Cup",
+            home_team_id: 1,
+            away_team_id: 2,
+            force: true,
+          }),
+        }));
+        const matchData = await m.json();
+
+        // Declare minors on both sides
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, side: "own", status: "none" }),
+        }));
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, side: "opp", status: "none" }),
+        }));
+
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("lineup_missing");
+      });
+
+      it("refuses if media asset is missing or external link (400 media_missing)", async () => {
+        const qaToken = roleTokens["qa_lead"];
+        const m = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            code: `MEDIA_MISSING_${Date.now()}`,
+            match_date: "2026-11-20",
+            competition: "Cup",
+            home_team_id: 1,
+            away_team_id: 2,
+            force: true,
+          }),
+        }));
+        const matchData = await m.json();
+
+        // Set minors and lineup
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, side: "own", status: "none" }),
+        }));
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, side: "opp", status: "none" }),
+        }));
+        await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            match_id: matchData.id,
+            side: "own",
+            expected_version: 0,
+            players: [{ shirt: 1, label: "GK", player_key: "K_1" }],
+          }),
+        }));
+
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("media_missing");
+      });
+
+      it("refuses if first-half kickoff is unsynced (400 kickoff_unsynced)", async () => {
+        const qaToken = roleTokens["qa_lead"];
+        const m = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            code: `KICKOFF_MISSING_${Date.now()}`,
+            match_date: "2026-11-20",
+            competition: "Cup",
+            home_team_id: 1,
+            away_team_id: 2,
+            force: true,
+          }),
+        }));
+        const matchData = await m.json();
+
+        // Minors, lineup, media
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, side: "own", status: "none" }),
+        }));
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, side: "opp", status: "none" }),
+        }));
+        await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            match_id: matchData.id,
+            side: "own",
+            expected_version: 0,
+            players: [{ shirt: 1, label: "GK", player_key: "K_1" }],
+          }),
+        }));
+        await withTenant(pool, "GCLUB", async (c) => {
+          const rights = await c.query(
+            `INSERT INTO rights_record (club_id, match_id, source, purpose)
+             VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
+            [matchData.id]
+          );
+          await c.query(
+            `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
+             VALUES ('GCLUB', $1, 'original', 'm.mp4', $2, 5400000)`,
+            [matchData.id, rights.rows[0].id]
+          );
+        });
+
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: matchData.id, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("kickoff_unsynced");
+      });
+
+      it("successfully opens pass and transitions match status to 'tagging'", async () => {
+        const annotatorToken = roleTokens["annotator"];
+
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({ match_id: p3bMatchId, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.pass).toBeDefined();
+        expect(data.pass.status).toBe("open");
+        expect(data.pass.purpose).toBe("primary");
+        p3bPassId = data.pass.id;
+
+        // Check tg_match_status has 'tagging'
+        const statusRows = await withTenant(pool, "GCLUB", (c) =>
+          c.query(
+            "SELECT status FROM tg_match_status WHERE match_id = $1 ORDER BY id DESC LIMIT 1",
+            [p3bMatchId]
+          )
+        );
+        expect(statusRows.rows[0].status).toBe("tagging");
+      });
+
+      it("refuses if user already has an open pass on the match (400 user_has_open_pass)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({ match_id: p3bMatchId, purpose: "primary" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("user_has_open_pass");
+      });
+
+      it("refuses if user attempts to hold both primary and blind_second on same match", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        // Annotator already has primary pass above
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({ match_id: p3bMatchId, purpose: "blind_second" }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("user_has_open_pass"); // blocked by open pass check first, or cannot_hold
+      });
+    });
+
+    // ── 9.2 annotate Content Validations & Idempotency ──────────────
+    describe("annotate Operations & Validation Rules (Pack §4.1, TG-06)", () => {
+      let createdAnnotationId: number;
+
+      it("refuses non-owner of the pass (403 forbidden)", async () => {
+        const analystToken = roleTokens["analyst"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${analystToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: `op_forbidden_${Date.now()}`,
+            term_code: "pass",
+            side: "own",
+            video_ms: 70000,
+          }),
+        }));
+        expect(res.status).toBe(403);
+      });
+
+      it("refuses when capture time is after end of video (400 capture_after_video_end)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: `op_video_end_${Date.now()}`,
+            term_code: "pass",
+            side: "own",
+            video_ms: 6000000, // media duration is 5400000
+            qualifiers: { outcome: "completed" },
+          }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("capture_after_video_end");
+      });
+
+      it("refuses when inside an exclusion window (400 inside_exclusion)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: `op_exclusion_${Date.now()}`,
+            term_code: "pass",
+            side: "own",
+            video_ms: 320000, // inside [300000, 360000]
+            qualifiers: { outcome: "completed" },
+          }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("inside_exclusion");
+      });
+
+      it("refuses when player is not in lineup (400 player_not_in_lineup)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: `op_lineup_fail_${Date.now()}`,
+            term_code: "pass",
+            side: "own",
+            video_ms: 70000,
+            shirt: 99, // shirt 99 not in lineup
+            qualifiers: { outcome: "completed" },
+          }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("player_not_in_lineup");
+      });
+
+      it("refuses when player is not on the pitch at that moment (400 player_not_on_pitch)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        // Player 10 was subbed OFF at video_ms: 120000. Try annotating at video_ms: 150000.
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: `op_pitch_fail_${Date.now()}`,
+            term_code: "pass",
+            side: "own",
+            video_ms: 150000,
+            shirt: 10,
+            qualifiers: { outcome: "completed" },
+          }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("player_not_on_pitch");
+      });
+
+      it("refuses when required taxonomy fields are missing (400 missing_required_field)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        // term 'pass' requires 'outcome' per taxonomy-fields.json
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: `op_missing_field_${Date.now()}`,
+            term_code: "pass",
+            side: "own",
+            video_ms: 80000,
+            shirt: 1, // starter keeper
+            qualifiers: {}, // missing 'outcome'
+          }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("missing_required_field");
+      });
+
+      it("successfully annotates and derives period_ms accurately", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const clientOpId = `op_valid_${Date.now()}`;
+
+        // Kickoff anchor: video_ms: 60000, period_ms: 0.
+        // Annotate at video_ms: 85000 -> period_ms should be 25000.
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: clientOpId,
+            term_code: "pass",
+            side: "own",
+            video_ms: 85000,
+            shirt: 1,
+            qualifiers: { outcome: "completed", height: "ground" },
+            participants: { intended_recipient: "OWN_10" },
+            x: 50.0,
+            y: 50.0,
+          }),
+        }));
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.annotation_id).toBeDefined();
+        expect(data.period_ms).toBe(25000); // 85000 - 60000
+        expect(data.period).toBe(1);
+        createdAnnotationId = data.annotation_id;
+      });
+
+      it("is idempotent on client_op_id (returns existing annotation with idempotent: true)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const clientOpId = `op_idempotent_${Date.now()}`;
+
+        // First call
+        const res1 = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: clientOpId,
+            term_code: "pass",
+            side: "own",
+            video_ms: 90000,
+            shirt: 1,
+            qualifiers: { outcome: "completed" },
+            participants: { intended_recipient: "OWN_10" },
+          }),
+        }));
+        expect(res1.status).toBe(200);
+        const d1 = await res1.json();
+        expect(d1.idempotent).toBeUndefined();
+
+        // Second call with same client_op_id
+        const res2 = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: clientOpId,
+            term_code: "pass",
+            side: "own",
+            video_ms: 90000,
+            shirt: 1,
+            qualifiers: { outcome: "completed" },
+            participants: { intended_recipient: "OWN_10" },
+          }),
+        }));
+        expect(res2.status).toBe(200);
+        const d2 = await res2.json();
+        expect(d2.idempotent).toBe(true);
+        expect(d2.annotation_id).toBe(d1.annotation_id);
+
+        // Verify only 1 record exists in DB
+        const countRes = await withTenant(pool, "GCLUB", (c) =>
+          c.query("SELECT COUNT(*) AS c FROM annotation WHERE client_op_id = $1", [clientOpId])
+        );
+        expect(Number(countRes.rows[0].c)).toBe(1);
+      });
+    });
+
+    // ── 9.3 revise Operations (TG-06) ──────────────────────────────
+    describe("revise Operations (TG-06)", () => {
+      let annToReviseId: number;
+
+      beforeAll(async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            pass_id: p3bPassId,
+            client_op_id: `op_for_revise_${Date.now()}`,
+            term_code: "pass",
+            side: "own",
+            video_ms: 95000,
+            shirt: 1,
+            qualifiers: { outcome: "completed" },
+            participants: { intended_recipient: "OWN_10" },
+          }),
+        }));
+        const d = await res.json();
+        annToReviseId = d.annotation_id;
+      });
+
+      it("refuses when expected_rev does not match latest revision (409 conflict)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=revise", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            annotation_id: annToReviseId,
+            expected_rev: 999, // stale rev
+            reason: "Fixing coordinates",
+          }),
+        }));
+        expect(res.status).toBe(409);
+        const err = await res.json();
+        expect(err.error).toBe("conflict");
+      });
+
+      it("refuses if reason is missing (400 invalid_request)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=revise", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            annotation_id: annToReviseId,
+            expected_rev: 1,
+            // reason omitted
+          }),
+        }));
+        expect(res.status).toBe(400);
+      });
+
+      it("refuses changing term_code (400 term_code_immutable)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=revise", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            annotation_id: annToReviseId,
+            expected_rev: 1,
+            term_code: "shot", // trying to alter immutable term
+            reason: "Changed mind from pass to shot",
+          }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("term_code_immutable");
+      });
+
+      it("successfully creates new revision (rev 2)", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=revise", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            annotation_id: annToReviseId,
+            expected_rev: 1,
+            reason: "Adjusted coordinates",
+            note: "Accurate position confirmed",
+          }),
+        }));
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.rev).toBe(2);
+        expect(data.state).toBe("active");
+      });
+
+      it("successfully withdraws annotation via revise (state = 'withdrawn')", async () => {
+        const annotatorToken = roleTokens["annotator"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=revise", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${annotatorToken}` },
+          body: JSON.stringify({
+            annotation_id: annToReviseId,
+            expected_rev: 2,
+            withdraw: true,
+            reason: "Tagged in error",
+          }),
+        }));
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.rev).toBe(3);
+        expect(data.state).toBe("withdrawn");
+      });
+    });
+
+    // ── 9.4 coverage, submit, and abandon ──────────────────────────
+    describe("coverage.declare, pass.submit, pass.abandon (TG-06)", () => {
+      let passForSubmitId: number;
+      let passForAbandonId: number;
+
+      beforeAll(async () => {
+        const qaToken = roleTokens["qa_lead"];
+        // Open two passes with qa_lead for submission and abandonment
+        const open1 = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: p3bMatchId, purpose: "primary" }),
+        }));
+        const d1 = await open1.json();
+        passForSubmitId = d1.pass.id;
+
+        const analystToken = roleTokens["analyst"];
+        const open2 = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${analystToken}` },
+          body: JSON.stringify({ match_id: p3bMatchId, purpose: "blind_second" }),
+        }));
+        const d2 = await open2.json();
+        passForAbandonId = d2.pass.id;
+      });
+
+      it("pass.submit refuses when coverage has not been declared (400 coverage_required)", async () => {
+        const qaToken = roleTokens["qa_lead"];
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ pass_id: passForSubmitId }),
+        }));
+        expect(res.status).toBe(400);
+        const err = await res.json();
+        expect(err.error).toBe("coverage_required");
+      });
+
+      it("coverage.declare records coverage and pass.submit succeeds, transitioning match to 'in_review'", async () => {
+        const qaToken = roleTokens["qa_lead"];
+
+        // 1. Declare coverage
+        const covRes = await POST(new Request("http://localhost:3600/api/tagging?op=coverage.declare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            pass_id: passForSubmitId,
+            side: "own",
+            period: 1,
+            term_codes: ["pass", "shot"],
+          }),
+        }));
+        expect(covRes.status).toBe(200);
+
+        // 2. Submit pass
+        const subRes = await POST(new Request("http://localhost:3600/api/tagging?op=pass.submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ pass_id: passForSubmitId }),
+        }));
+        expect(subRes.status).toBe(200);
+        const subData = await subRes.json();
+        expect(subData.status).toBe("submitted");
+
+        // 3. Verify match status is now 'in_review'
+        const statusRows = await withTenant(pool, "GCLUB", (c) =>
+          c.query(
+            "SELECT status FROM tg_match_status WHERE match_id = $1 ORDER BY id DESC LIMIT 1",
+            [p3bMatchId]
+          )
+        );
+        expect(statusRows.rows[0].status).toBe("in_review");
+      });
+
+      it("pass.abandon requires reason and transitions pass to 'abandoned'", async () => {
+        const analystToken = roleTokens["analyst"];
+
+        // Missing reason -> 400
+        const noReason = await POST(new Request("http://localhost:3600/api/tagging?op=pass.abandon", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${analystToken}` },
+          body: JSON.stringify({ pass_id: passForAbandonId }),
+        }));
+        expect(noReason.status).toBe(400);
+
+        // With reason -> 200
+        const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.abandon", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${analystToken}` },
+          body: JSON.stringify({ pass_id: passForAbandonId, reason: "Corrupted audio stream" }),
+        }));
+        expect(res.status).toBe(200);
+        const data = await res.json();
+        expect(data.status).toBe("abandoned");
+      });
+    });
+
+    // ── 9.5 Complete Phase 3b End-to-End HTTP Flow ─────────────────
+    describe("Phase 3b: Complete HTTP Flow", () => {
+      it("executes: pass.open -> annotate twice (idempotent) -> revise -> withdraw -> coverage -> submit", async () => {
+        const qaToken = roleTokens["qa_lead"];
+
+        // 1. Create fresh match
+        const mRes = await POST(new Request("http://localhost:3600/api/tagging?op=match.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            code: `E2E_3B_${Date.now()}`,
+            match_date: "2026-11-28",
+            competition: "E2E Trophy",
+            home_team_id: 1,
+            away_team_id: 2,
+            force: true,
+          }),
+        }));
+        const e2eMatch = await mRes.json();
+
+        // 2. Set minors both sides
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: e2eMatch.id, side: "own", status: "none" }),
+        }));
+        await POST(new Request("http://localhost:3600/api/tagging?op=minors.set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: e2eMatch.id, side: "opp", status: "none" }),
+        }));
+
+        // 3. Save lineups
+        await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            match_id: e2eMatch.id,
+            side: "own",
+            expected_version: 0,
+            players: [{ shirt: 10, label: "Captain", player_key: "CAPT_10", starter: true }],
+          }),
+        }));
+        await POST(new Request("http://localhost:3600/api/tagging?op=lineup.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            match_id: e2eMatch.id,
+            side: "opp",
+            expected_version: 0,
+            players: [{ shirt: 9, label: "Opp 9", player_key: "OPP_9", starter: true }],
+          }),
+        }));
+
+        // 4. Attach media asset
+        await withTenant(pool, "GCLUB", async (c) => {
+          const rights = await c.query(
+            `INSERT INTO rights_record (club_id, match_id, source, purpose)
+             VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
+            [e2eMatch.id]
+          );
+          await c.query(
+            `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
+             VALUES ('GCLUB', $1, 'original', 'e2e.mp4', $2, 5400000)`,
+            [e2eMatch.id, rights.rows[0].id]
+          );
+        });
+
+        // 5. Sync kickoff anchor
+        await POST(new Request("http://localhost:3600/api/tagging?op=sync.save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            match_id: e2eMatch.id,
+            expected_version: 0,
+            anchors: [{ period: 1, kind: "kickoff", video_ms: 10000, period_ms: 0 }],
+          }),
+        }));
+
+        // Step 1: pass.open
+        const openRes = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ match_id: e2eMatch.id, purpose: "primary" }),
+        }));
+        expect(openRes.status).toBe(200);
+        const { pass } = await openRes.json();
+
+        // Step 2: annotate first time
+        const clientOpId = `flow_op_${Date.now()}`;
+        const annRes1 = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            pass_id: pass.id,
+            client_op_id: clientOpId,
+            term_code: "pass",
+            side: "own",
+            video_ms: 25000,
+            shirt: 10,
+            qualifiers: { outcome: "completed", height: "ground" },
+            participants: { intended_recipient: "CAPT_10" },
+          }),
+        }));
+        expect(annRes1.status).toBe(200);
+        const ann1 = await annRes1.json();
+        expect(ann1.annotation_id).toBeDefined();
+
+        // Step 3: annotate second time with same client_op_id (idempotency check)
+        const annRes2 = await POST(new Request("http://localhost:3600/api/tagging?op=annotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            pass_id: pass.id,
+            client_op_id: clientOpId,
+            term_code: "pass",
+            side: "own",
+            video_ms: 25000,
+            shirt: 10,
+            qualifiers: { outcome: "completed", height: "ground" },
+            participants: { intended_recipient: "CAPT_10" },
+          }),
+        }));
+        expect(annRes2.status).toBe(200);
+        const ann2 = await annRes2.json();
+        expect(ann2.idempotent).toBe(true);
+        expect(ann2.annotation_id).toBe(ann1.annotation_id);
+
+        // Step 4: revise
+        const revRes = await POST(new Request("http://localhost:3600/api/tagging?op=revise", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            annotation_id: ann1.annotation_id,
+            expected_rev: 1,
+            reason: "Updated outcome details",
+            note: "Key pass in build-up",
+          }),
+        }));
+        expect(revRes.status).toBe(200);
+        const revData = await revRes.json();
+        expect(revData.rev).toBe(2);
+
+        // Step 5: withdraw revision
+        const withRes = await POST(new Request("http://localhost:3600/api/tagging?op=revise", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            annotation_id: ann1.annotation_id,
+            expected_rev: 2,
+            withdraw: true,
+            reason: "Overturned by lead review",
+          }),
+        }));
+        expect(withRes.status).toBe(200);
+        const withData = await withRes.json();
+        expect(withData.state).toBe("withdrawn");
+
+        // Step 6: coverage.declare
+        const covRes = await POST(new Request("http://localhost:3600/api/tagging?op=coverage.declare", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({
+            pass_id: pass.id,
+            side: "own",
+            period: 1,
+            term_codes: ["pass"],
+          }),
+        }));
+        expect(covRes.status).toBe(200);
+
+        // Step 7: pass.submit
+        const subRes = await POST(new Request("http://localhost:3600/api/tagging?op=pass.submit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Cookie: `mz_session=${qaToken}` },
+          body: JSON.stringify({ pass_id: pass.id }),
+        }));
+        expect(subRes.status).toBe(200);
+        const subData = await subRes.json();
+        expect(subData.status).toBe("submitted");
+      });
+    });
+  });
 });
+

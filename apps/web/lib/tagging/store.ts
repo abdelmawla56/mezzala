@@ -785,6 +785,13 @@ export async function saveMatch(
         [clubId, code, body.match_date, body.home_team_id, body.away_team_id, body.competition || "League", body.venue, body.round, body.pitch_length_m, body.pitch_width_m]
       );
       matchId = res.rows[0].id;
+
+      // Lifecycle status row: 'setup' on creation
+      await c.query(
+        `INSERT INTO tg_match_status (club_id, match_id, status, reason, changed_by)
+         VALUES ($1, $2, 'setup', 'Initial match setup', $3)`,
+        [clubId, matchId, userId]
+      );
     }
 
     await auditLog(c, userId, clubId, "MATCH_SAVE", "tg_match", matchId!);
@@ -879,6 +886,8 @@ export async function saveLineup(
     }
 
     // 2. Check minors rule (:302)
+    // Opponent labels are not stored while opponent's minors status is anything other than 'none'
+    // (drop labels for 'present', 'unknown', AND when no declaration exists yet). Own-side unaffected.
     let labels_dropped = false;
     if (body.side === "opp") {
       const minorsCheck = await c.query(
@@ -887,7 +896,7 @@ export async function saveLineup(
           ORDER BY id DESC LIMIT 1`,
         [body.match_id, clubId]
       );
-      if (minorsCheck.rows.length > 0 && minorsCheck.rows[0].status === "present") {
+      if (minorsCheck.rows.length === 0 || minorsCheck.rows[0].status !== "none") {
         labels_dropped = true;
       }
     }
@@ -1013,7 +1022,17 @@ export async function withdrawTimeline(
     );
 
     await auditLog(c, userId, clubId, "TIMELINE_WITHDRAW", "tg_timeline", res.rows[0].id);
-    return { status: 200, data: { ok: true, success: true, withdrawn: true, withdrawn_id: orig.id, withdrawal_id: res.rows[0].id } };
+    return {
+      status: 200,
+      data: {
+        ok: true,
+        success: true,
+        withdrawn: true,
+        withdrawn_id: orig.id,
+        withdrawal_id: res.rows[0].id,
+        withdrawal_row_id: res.rows[0].id,
+      },
+    };
   });
 }
 
@@ -1115,5 +1134,645 @@ export async function saveSync(
       status: 200,
       data: { success: true, sync_set_id: syncSetId, version: nextVersion },
     };
+  });
+}
+
+/**
+ * ── Phase 3b Pass Flow Operations ────────────────────────────
+ */
+
+/**
+ * pass.open (TG-01): Opens a tagging pass under the 9-step precondition chain of Pack §2.3.
+ * Roles: annotator, qa_lead, analyst
+ */
+export async function openPass(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    match_id: number;
+    purpose?: "primary" | "blind_second" | "trial";
+    blind?: boolean;
+    tag_template_version_id?: number;
+    media_asset_id?: number;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    const purpose = body.purpose || "primary";
+
+    // 1. Role check: annotator, qa_lead, analyst
+    if (!["annotator", "qa_lead", "analyst"].includes(userRole)) {
+      return { status: 403, error: "forbidden", error_ar: "الدور غير مصرح له بفتح وسم" };
+    }
+
+    if (!body.match_id) {
+      return { status: 400, error: "invalid_request", error_ar: "معرف المباراة مطلوب" };
+    }
+
+    const matchRes = await c.query("SELECT id FROM tg_match WHERE id = $1 AND club_id = $2", [body.match_id, clubId]);
+    if (matchRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    // 2. Match not signed (Pack §2.3)
+    const signCheck = await c.query(
+      "SELECT 1 FROM match_signoff WHERE match_id = $1 AND club_id = $2 AND action = 'sign'",
+      [body.match_id, clubId]
+    );
+    if (signCheck.rows.length > 0) {
+      return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
+    }
+
+    // 3. Taxonomy frozen unless purpose trial (Pack §2.3)
+    if (purpose !== "trial") {
+      const taxCheck = await c.query("SELECT status FROM taxonomy_version ORDER BY id DESC LIMIT 1");
+      if (taxCheck.rows.length === 0 || taxCheck.rows[0].status !== "frozen") {
+        return { status: 400, error: "taxonomy_not_frozen", error_ar: "إصدار التصنيف غير مجمد" };
+      }
+    }
+
+    // 4. Minors declared for both sides (Pack §2.3)
+    const minorsCheck = await c.query(
+      "SELECT DISTINCT side FROM tg_minors WHERE match_id = $1 AND club_id = $2",
+      [body.match_id, clubId]
+    );
+    const declaredSides = minorsCheck.rows.map((r: any) => r.side);
+    if (!declaredSides.includes("own") || !declaredSides.includes("opp")) {
+      return { status: 400, error: "minors_undeclared", error_ar: "إقرار القاصرين مطلوب لكلا الفريقين" };
+    }
+
+    // 5. Own lineup saved (Pack §2.3)
+    const lineupCheck = await c.query(
+      "SELECT 1 FROM tg_lineup WHERE match_id = $1 AND side = 'own' AND club_id = $2 LIMIT 1",
+      [body.match_id, clubId]
+    );
+    if (lineupCheck.rows.length === 0) {
+      return { status: 400, error: "lineup_missing", error_ar: "تشكيلة الفريق الخاص مطلوبة قبل فتح الوسم" };
+    }
+
+    // 6. Media present and not an external link (Pack §2.3)
+    const mediaCheck = await c.query(
+      "SELECT id, duration_ms FROM media_asset WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') LIMIT 1",
+      [body.match_id, clubId]
+    );
+    if (mediaCheck.rows.length === 0) {
+      return { status: 400, error: "media_missing", error_ar: "الوسائط غير موجودة أو مجرد رابط خارجي" };
+    }
+    const mediaAsset = mediaCheck.rows[0];
+
+    // 7. First-half kickoff synced (Pack §2.3)
+    const kickoffCheck = await c.query(
+      `SELECT sa.id FROM sync_anchor sa
+         JOIN sync_set ss ON ss.id = sa.sync_set_id
+        WHERE ss.match_id = $1 AND sa.club_id = $2 AND sa.period = 1 AND sa.kind = 'kickoff'
+        LIMIT 1`,
+      [body.match_id, clubId]
+    );
+    if (kickoffCheck.rows.length === 0) {
+      return { status: 400, error: "kickoff_unsynced", error_ar: "نقطة انطلاق الشوط الأول غير متزامنة" };
+    }
+
+    // 8. No other open pass by the same user on the match (Pack §2.3)
+    const userOpenPass = await c.query(
+      "SELECT 1 FROM tagging_pass WHERE match_id = $1 AND user_id = $2 AND club_id = $3 AND status = 'open'",
+      [body.match_id, userId, clubId]
+    );
+    if (userOpenPass.rows.length > 0) {
+      return { status: 400, error: "user_has_open_pass", error_ar: "لديك وسم مفتوح بالفعل لهذه المباراة" };
+    }
+
+    // 9. The same user cannot hold both primary and blind_second on one match (Pack §2.3)
+    if (purpose === "primary" || purpose === "blind_second") {
+      const opposingPurpose = purpose === "primary" ? "blind_second" : "primary";
+      const userOpposingPass = await c.query(
+        "SELECT 1 FROM tagging_pass WHERE match_id = $1 AND user_id = $2 AND club_id = $3 AND purpose = $4",
+        [body.match_id, userId, clubId, opposingPurpose]
+      );
+      if (userOpposingPass.rows.length > 0) {
+        return {
+          status: 400,
+          error: "cannot_hold_primary_and_blind",
+          error_ar: "لا يمكن لنفس المستخدم تولي الوسم الأساسي والأعمى لنفس المباراة",
+        };
+      }
+    }
+
+    const isBlind = purpose === "blind_second" || !!body.blind;
+
+    const passRes = await c.query(
+      `INSERT INTO tagging_pass (club_id, match_id, user_id, purpose, blind, tag_template_version_id, media_asset_id, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'open')
+       RETURNING *`,
+      [clubId, body.match_id, userId, purpose, isBlind, body.tag_template_version_id || null, body.media_asset_id || mediaAsset.id]
+    );
+    const pass = passRes.rows[0];
+
+    // Lifecycle status transition: 'tagging' on first open pass (unless already tagging or later)
+    const statusCheck = await c.query(
+      "SELECT status FROM tg_match_status WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1",
+      [body.match_id, clubId]
+    );
+    if (statusCheck.rows.length === 0 || statusCheck.rows[0].status === "setup") {
+      await c.query(
+        `INSERT INTO tg_match_status (club_id, match_id, status, reason, changed_by)
+         VALUES ($1, $2, 'tagging', 'First pass opened', $3)`,
+        [clubId, body.match_id, userId]
+      );
+    }
+
+    await auditLog(c, userId, clubId, "PASS_OPEN", "tagging_pass", pass.id);
+    return { status: 200, data: { success: true, pass } };
+  });
+}
+
+/**
+ * annotate (TG-06): Creates a new annotation with initial revision under content validations.
+ * Idempotent on client_op_id.
+ * Validates: capture after video end, inside exclusion, player not in lineup, player not on pitch.
+ * Derives period_ms using derive(video_ms, anchors).
+ */
+export async function annotate(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    pass_id: number;
+    client_op_id: string;
+    kind?: "event" | "interval";
+    term_code: string;
+    side: "own" | "opp";
+    video_ms: number;
+    video_end_ms?: number;
+    player_key?: string;
+    shirt?: number;
+    qualifiers?: Record<string, any>;
+    participants?: Record<string, any>;
+    links?: any[];
+    context?: Record<string, any>;
+    location_state?: string;
+    x?: number;
+    y?: number;
+    end_x?: number;
+    end_y?: number;
+    note?: string;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.pass_id || !body.client_op_id || !body.term_code || !body.side || body.video_ms === undefined) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات الحدث غير كاملة" };
+    }
+
+    // 1. Idempotency on client_op_id
+    const existing = await c.query(
+      `SELECT a.id, a.client_op_id, a.match_id, a.pass_id, ar.id AS revision_id, ar.rev, ar.term_code, ar.video_ms, ar.period_ms, ar.state
+         FROM annotation a
+         JOIN annotation_revision ar ON ar.annotation_id = a.id
+        WHERE a.client_op_id = $1 AND a.club_id = $2
+        ORDER BY ar.rev DESC LIMIT 1`,
+      [body.client_op_id, clubId]
+    );
+    if (existing.rows.length > 0) {
+      return {
+        status: 200,
+        data: {
+          success: true,
+          idempotent: true,
+          annotation_id: existing.rows[0].id,
+          revision_id: existing.rows[0].revision_id,
+          period_ms: Number(existing.rows[0].period_ms),
+        },
+      };
+    }
+
+    // 2. Fetch pass and verify owner + open status
+    const passRes = await c.query("SELECT * FROM tagging_pass WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
+    if (passRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "الوسم غير موجود" };
+    }
+    const pass = passRes.rows[0];
+
+    if (pass.user_id !== userId) {
+      return { status: 403, error: "forbidden", error_ar: "الوسم متاح لمالكه فقط" };
+    }
+    if (pass.status !== "open") {
+      return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق أو تم تسليمه" };
+    }
+
+    // 3. Match not signed
+    const signCheck = await c.query(
+      "SELECT 1 FROM match_signoff WHERE match_id = $1 AND club_id = $2 AND action = 'sign'",
+      [pass.match_id, clubId]
+    );
+    if (signCheck.rows.length > 0) {
+      return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
+    }
+
+    // 4. checkContent validations:
+    // a. Capture time after end of video
+    const mediaRes = await c.query(
+      "SELECT duration_ms FROM media_asset WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') ORDER BY id ASC LIMIT 1",
+      [pass.match_id, clubId]
+    );
+    if (mediaRes.rows.length > 0 && mediaRes.rows[0].duration_ms) {
+      if (body.video_ms > Number(mediaRes.rows[0].duration_ms)) {
+        return { status: 400, error: "capture_after_video_end", error_ar: "وقت الالتقاط بعد نهاية الفيديو" };
+      }
+    }
+
+    // b. Inside a replay/exclusion via media_exclusion
+    const exclCheck = await c.query(
+      `SELECT 1 FROM media_exclusion me
+         JOIN sync_set ss ON ss.id = me.sync_set_id
+        WHERE ss.match_id = $1 AND me.club_id = $2 AND $3 >= me.start_video_ms AND $3 <= me.end_video_ms`,
+      [pass.match_id, clubId, body.video_ms]
+    );
+    if (exclCheck.rows.length > 0) {
+      return { status: 400, error: "inside_exclusion", error_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض" };
+    }
+
+    // c. Player not in the lineup
+    const playerKey = body.player_key || (body.participants?.actor ? String(body.participants.actor) : undefined);
+    const shirt = body.shirt;
+
+    if (playerKey || shirt !== undefined) {
+      let lineupQuery = "SELECT * FROM tg_lineup WHERE match_id = $1 AND side = $2 AND club_id = $3";
+      const lineupParams: any[] = [pass.match_id, body.side, clubId];
+      if (playerKey && shirt !== undefined) {
+        lineupQuery += " AND (player_key = $4 OR shirt = $5)";
+        lineupParams.push(playerKey, shirt);
+      } else if (playerKey) {
+        lineupQuery += " AND player_key = $4";
+        lineupParams.push(playerKey);
+      } else {
+        lineupQuery += " AND shirt = $4";
+        lineupParams.push(shirt);
+      }
+      const playerLineup = await c.query(lineupQuery, lineupParams);
+      if (playerLineup.rows.length === 0) {
+        return { status: 400, error: "player_not_in_lineup", error_ar: "اللاعب غير مسجل في تشكيلة الفريق" };
+      }
+
+      // d. Player not on the pitch at that moment (using substitutions and red cards from non-withdrawn timeline rows)
+      const pRow = playerLineup.rows[0];
+      const isStarter = pRow.starter === true;
+
+      // Query non-withdrawn substitutions and cards for this match occurring at or before video_ms
+      const timelineEvents = await c.query(
+        `SELECT * FROM tg_timeline
+          WHERE match_id = $1 AND club_id = $2
+            AND withdrawn = false
+            AND id NOT IN (
+              SELECT COALESCE((data->>'withdrawn_id')::bigint, 0)
+                FROM tg_timeline
+               WHERE match_id = $1 AND club_id = $2 AND withdrawn = true
+            )
+            AND COALESCE((data->>'video_ms')::bigint, 0) <= $3
+          ORDER BY period ASC, period_ms ASC, id ASC`,
+        [pass.match_id, clubId, body.video_ms]
+      );
+
+      let onPitch = isStarter;
+      for (const ev of timelineEvents.rows) {
+        const evData = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data || {};
+        if (ev.event_code === "substitution") {
+          const offKey = String(evData.player_off || evData.off || "");
+          const onKey = String(evData.player_on || evData.on || "");
+          if (offKey === pRow.player_key || offKey === String(pRow.shirt)) {
+            onPitch = false;
+          }
+          if (onKey === pRow.player_key || onKey === String(pRow.shirt)) {
+            onPitch = true;
+          }
+        } else if (ev.event_code === "red_card" || ev.event_code === "second_yellow") {
+          const carded = String(evData.player || evData.player_key || evData.shirt || "");
+          if (carded === pRow.player_key || carded === String(pRow.shirt)) {
+            onPitch = false;
+          }
+        }
+      }
+
+      if (!onPitch) {
+        return { status: 400, error: "player_not_on_pitch", error_ar: "اللاعب ليس في الملعب في هذه اللحظة" };
+      }
+    }
+
+    // e. Required fields from taxonomy-fields.json
+    const taxData = getTaxonomyData();
+    const termSpec = taxData.terms?.[body.term_code];
+    if (termSpec && Array.isArray(termSpec.required)) {
+      const q = body.qualifiers || {};
+      const p = body.participants || {};
+      for (const reqField of termSpec.required) {
+        const val = q[reqField] !== undefined ? q[reqField] : (p[reqField] !== undefined ? p[reqField] : (body as any)[reqField]);
+        if (val === undefined || val === null || val === "") {
+          return {
+            status: 400,
+            error: "missing_required_field",
+            error_ar: `الحقل المطلوب '${reqField}' مفقود للمصطلح '${body.term_code}'`,
+          };
+        }
+      }
+    }
+
+    // f. Derive period_ms with derive(video_ms, anchors), never trust client
+    const anchorsRes = await c.query(
+      `SELECT sa.period, sa.kind, sa.video_ms, sa.period_ms
+         FROM sync_anchor sa
+         JOIN sync_set ss ON ss.id = sa.sync_set_id
+        WHERE ss.match_id = $1 AND ss.club_id = $2
+        ORDER BY sa.period, sa.video_ms ASC`,
+      [pass.match_id, clubId]
+    );
+    const anchors = anchorsRes.rows;
+    const derivedPeriodMs = derive(body.video_ms, anchors);
+
+    // Determine period
+    let activePeriod = 1;
+    const latestAnchor = [...anchors].reverse().find((a) => a.video_ms <= body.video_ms);
+    if (latestAnchor) activePeriod = latestAnchor.period;
+
+    const kind = body.kind || (termSpec?.kind === "interval" ? "interval" : "event");
+
+    // Append-only INSERT into annotation
+    const annRes = await c.query(
+      `INSERT INTO annotation (club_id, match_id, kind, origin, pass_id, created_by, client_op_id)
+       VALUES ($1, $2, $3, 'human', $4, $5, $6)
+       RETURNING id`,
+      [clubId, pass.match_id, kind, pass.id, userId, body.client_op_id]
+    );
+    const annId = annRes.rows[0].id;
+
+    // Append-only INSERT into annotation_revision
+    const revRes = await c.query(
+      `INSERT INTO annotation_revision (
+         annotation_id, rev, state, video_ms, video_end_ms, period, period_ms,
+         term_code, side, qualifiers, participants, links, context,
+         location_state, x, y, end_x, end_y, note, created_by
+       ) VALUES ($1, 1, 'active', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+       RETURNING id`,
+      [
+        annId,
+        body.video_ms,
+        body.video_end_ms || null,
+        activePeriod,
+        derivedPeriodMs,
+        body.term_code,
+        body.side,
+        JSON.stringify(body.qualifiers || {}),
+        JSON.stringify(body.participants || {}),
+        JSON.stringify(body.links || []),
+        JSON.stringify(body.context || {}),
+        body.location_state || "entered",
+        body.x ?? null,
+        body.y ?? null,
+        body.end_x ?? null,
+        body.end_y ?? null,
+        body.note || null,
+        userId,
+      ]
+    );
+    const revId = revRes.rows[0].id;
+
+    await auditLog(c, userId, clubId, "ANNOTATE", "annotation", annId);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        annotation_id: annId,
+        revision_id: revId,
+        period_ms: derivedPeriodMs,
+        period: activePeriod,
+      },
+    };
+  });
+}
+
+/**
+ * revise (TG-06): Creates a new revision for an existing annotation.
+ * Checks expected_rev (409 on mismatch), enforces immutable term_code, requires reason.
+ * If withdraw=true, writes revision with state 'withdrawn' (append-only contract).
+ */
+export async function reviseAnnotation(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    annotation_id: number;
+    expected_rev: number;
+    reason: string;
+    withdraw?: boolean;
+    term_code?: string;
+    video_ms?: number;
+    video_end_ms?: number;
+    qualifiers?: Record<string, any>;
+    participants?: Record<string, any>;
+    note?: string;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.annotation_id || body.expected_rev === undefined || !body.reason) {
+      return { status: 400, error: "invalid_request", error_ar: "معرف الحدث ورقم المراجعة المتوقع والسبب مطلوبان" };
+    }
+
+    const annRes = await c.query(
+      `SELECT a.*, tp.user_id AS pass_owner_id, tp.status AS pass_status
+         FROM annotation a
+         JOIN tagging_pass tp ON tp.id = a.pass_id
+        WHERE a.id = $1 AND a.club_id = $2`,
+      [body.annotation_id, clubId]
+    );
+    if (annRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "الحدث غير موجود" };
+    }
+    const ann = annRes.rows[0];
+
+    // Pass owner only, pass open
+    if (ann.pass_owner_id !== userId) {
+      return { status: 403, error: "forbidden", error_ar: "المراجعة متاحة فقط لمالك الوسم" };
+    }
+    if (ann.pass_status !== "open") {
+      return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق" };
+    }
+
+    // Latest revision
+    const revRes = await c.query(
+      `SELECT * FROM annotation_revision WHERE annotation_id = $1 ORDER BY rev DESC LIMIT 1`,
+      [body.annotation_id]
+    );
+    if (revRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المراجعة غير موجودة" };
+    }
+    const latestRev = revRes.rows[0];
+
+    // Stale revision check (409)
+    if (latestRev.rev !== body.expected_rev) {
+      return { status: 409, error: "conflict", error_ar: "تعارض في إصدار المراجعة (stale revision)" };
+    }
+
+    // term_code may not change
+    if (body.term_code && body.term_code !== latestRev.term_code) {
+      return { status: 400, error: "term_code_immutable", error_ar: "لا يمكن تغيير رمز المصطلح أثناء التعديل" };
+    }
+
+    const nextRev = latestRev.rev + 1;
+    const newState = body.withdraw ? "withdrawn" : "active";
+
+    const newRevRes = await c.query(
+      `INSERT INTO annotation_revision (
+         annotation_id, rev, state, video_ms, video_end_ms, period, period_ms,
+         term_code, side, qualifiers, participants, links, context,
+         location_state, x, y, end_x, end_y, note, reason, created_by, supersedes
+       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
+       RETURNING id`,
+      [
+        ann.id,
+        nextRev,
+        newState,
+        body.video_ms !== undefined ? body.video_ms : latestRev.video_ms,
+        body.video_end_ms !== undefined ? body.video_end_ms : latestRev.video_end_ms,
+        latestRev.period,
+        latestRev.period_ms,
+        latestRev.term_code,
+        latestRev.side,
+        JSON.stringify(body.qualifiers || latestRev.qualifiers || {}),
+        JSON.stringify(body.participants || latestRev.participants || {}),
+        latestRev.links,
+        latestRev.context,
+        latestRev.location_state,
+        latestRev.x,
+        latestRev.y,
+        latestRev.end_x,
+        latestRev.end_y,
+        body.note || latestRev.note,
+        body.reason,
+        userId,
+        latestRev.id,
+      ]
+    );
+
+    await auditLog(c, userId, clubId, body.withdraw ? "ANNOTATION_WITHDRAW" : "REVISE", "annotation_revision", newRevRes.rows[0].id);
+    return {
+      status: 200,
+      data: {
+        success: true,
+        annotation_id: ann.id,
+        rev: nextRev,
+        revision_id: newRevRes.rows[0].id,
+        state: newState,
+      },
+    };
+  });
+}
+
+/**
+ * coverage.declare (TG-06): Declares coverage for a pass (append-only on tg_coverage).
+ * Pass owner only, pass open.
+ */
+export async function declareCoverage(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    pass_id: number;
+    side: "own" | "opp";
+    period: number;
+    term_codes: string[];
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.pass_id || !body.side || !body.period || !Array.isArray(body.term_codes)) {
+      return { status: 400, error: "invalid_request", error_ar: "بيانات التغطية غير مكتملة" };
+    }
+
+    const passRes = await c.query("SELECT * FROM tagging_pass WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
+    if (passRes.rows.length === 0) return { status: 404, error: "not_found", error_ar: "الوسم غير موجود" };
+    const pass = passRes.rows[0];
+
+    if (pass.user_id !== userId) return { status: 403, error: "forbidden", error_ar: "التغطية متاحة لمالك الوسم فقط" };
+    if (pass.status !== "open") return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق" };
+
+    const res = await c.query(
+      `INSERT INTO tg_coverage (club_id, pass_id, side, period, term_codes)
+       VALUES ($1, $2, $3, $4, $5)
+       RETURNING id`,
+      [clubId, body.pass_id, body.side, body.period, body.term_codes]
+    );
+
+    await auditLog(c, userId, clubId, "COVERAGE_DECLARE", "tg_coverage", res.rows[0].id);
+    return { status: 200, data: { success: true, id: res.rows[0].id } };
+  });
+}
+
+/**
+ * pass.submit (TG-06): Submits a pass for QA review. Refused without coverage.
+ * Pass owner only, pass open.
+ */
+export async function submitPass(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    pass_id: number;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.pass_id) return { status: 400, error: "invalid_request", error_ar: "معرف الوسم مطلوب" };
+
+    const passRes = await c.query("SELECT * FROM tagging_pass WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
+    if (passRes.rows.length === 0) return { status: 404, error: "not_found", error_ar: "الوسم غير موجود" };
+    const pass = passRes.rows[0];
+
+    if (pass.user_id !== userId) return { status: 403, error: "forbidden", error_ar: "تسليم الوسم متاح لمالكه فقط" };
+    if (pass.status !== "open") return { status: 400, error: "pass_not_open", error_ar: "الوسم تم تسليمه بالفعل أو تم إلغاؤه" };
+
+    // Refused without coverage
+    const covCheck = await c.query("SELECT 1 FROM tg_coverage WHERE pass_id = $1 AND club_id = $2 LIMIT 1", [body.pass_id, clubId]);
+    if (covCheck.rows.length === 0) {
+      return { status: 400, error: "coverage_required", error_ar: "لا يمكن تسليم الوسم دون تغطية معلنة" };
+    }
+
+    await c.query("UPDATE tagging_pass SET status = 'submitted' WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
+
+    // Match status transition to 'in_review'
+    await c.query(
+      `INSERT INTO tg_match_status (club_id, match_id, status, reason, changed_by)
+       VALUES ($1, $2, 'in_review', 'Pass submitted for QA review', $3)`,
+      [clubId, pass.match_id, userId]
+    );
+
+    await auditLog(c, userId, clubId, "PASS_SUBMIT", "tagging_pass", body.pass_id);
+    return { status: 200, data: { success: true, pass_id: body.pass_id, status: "submitted" } };
+  });
+}
+
+/**
+ * pass.abandon (TG-06): Marks a pass as abandoned. Reason required.
+ * Pass owner only, pass open.
+ */
+export async function abandonPass(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    pass_id: number;
+    reason: string;
+  }
+): Promise<StoreResult> {
+  return withTenant(pool, clubId, async (c) => {
+    if (!body.pass_id || !body.reason) {
+      return { status: 400, error: "invalid_request", error_ar: "معرف الوسم وسبب الإلغاء مطلوبان" };
+    }
+
+    const passRes = await c.query("SELECT * FROM tagging_pass WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
+    if (passRes.rows.length === 0) return { status: 404, error: "not_found", error_ar: "الوسم غير موجود" };
+    const pass = passRes.rows[0];
+
+    if (pass.user_id !== userId) return { status: 403, error: "forbidden", error_ar: "إلغاء الوسم متاح لمالكه فقط" };
+    if (pass.status !== "open") return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق بالفعل" };
+
+    await c.query("UPDATE tagging_pass SET status = 'abandoned', abandon_reason = $1 WHERE id = $2 AND club_id = $3", [body.reason, body.pass_id, clubId]);
+
+    await auditLog(c, userId, clubId, "PASS_ABANDON", "tagging_pass", body.pass_id);
+    return { status: 200, data: { success: true, pass_id: body.pass_id, status: "abandoned" } };
   });
 }
