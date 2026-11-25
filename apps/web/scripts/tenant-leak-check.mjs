@@ -117,12 +117,21 @@ async function checkHttpAnonymous() {
 
 async function checkTimingEqualization() {
   console.log("\n-> 2. Testing login timing equalization (unknown email vs wrong password)...");
-  const samples = 4;
+  const SAMPLES = 30;
+  console.log(`   Measuring ${SAMPLES} samples each with bcrypt cost factor 10...`);
+
+  // Warm-up call to eliminate cold connection / JIT compilation skew
+  await fetch(`${BASE_URL}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: "warmup@mezzala.test", password: "WrongPassword123!" }),
+  });
+
   const unknownTimes = [];
   const wrongPwTimes = [];
 
-  // Unknown email
-  for (let i = 0; i < samples; i++) {
+  // 1. Unknown email measurements (30 samples)
+  for (let i = 0; i < SAMPLES; i++) {
     const t0 = performance.now();
     await fetch(`${BASE_URL}/api/auth/login`, {
       method: "POST",
@@ -132,31 +141,97 @@ async function checkTimingEqualization() {
     unknownTimes.push(performance.now() - t0);
   }
 
-  // Known email, wrong password (using distinct test emails to avoid triggering lockout)
-  for (let i = 0; i < samples; i++) {
+  // 2. Known email, wrong password measurements (30 samples)
+  // Clear lockout counter before each attempt so bcrypt runs on every sample without triggering 429
+  for (let i = 0; i < SAMPLES; i++) {
+    await appPool.query("DELETE FROM login_lockout WHERE email = 'coach@mezzala.test'");
     const t0 = performance.now();
     await fetch(`${BASE_URL}/api/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: "coach@mezzala.test", password: `Wrong_${i}_123!` }),
+      body: JSON.stringify({ email: "coach@mezzala.test", password: "WrongPassword123!" }),
     });
     wrongPwTimes.push(performance.now() - t0);
   }
+  await appPool.query("DELETE FROM login_lockout WHERE email = 'coach@mezzala.test'");
 
-  const avgUnknown = unknownTimes.reduce((a, b) => a + b, 0) / samples;
-  const avgWrongPw = wrongPwTimes.reduce((a, b) => a + b, 0) / samples;
-  const diffMs = Math.abs(avgUnknown - avgWrongPw);
-  const ratio = Math.max(avgUnknown, avgWrongPw) / Math.min(avgUnknown, avgWrongPw);
+  function median(arr) {
+    const sorted = [...arr].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 !== 0 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  }
 
-  console.log(`   Avg unknown email time:    ${avgUnknown.toFixed(1)} ms`);
-  console.log(`   Avg wrong password time:   ${avgWrongPw.toFixed(1)} ms`);
-  console.log(`   Difference: ${diffMs.toFixed(1)} ms (Ratio: ${ratio.toFixed(2)})`);
+  const medianUnknown = median(unknownTimes);
+  const medianWrongPw = median(wrongPwTimes);
+  const ratio = Math.max(medianUnknown, medianWrongPw) / Math.min(medianUnknown, medianWrongPw);
 
-  if (ratio > 2.5 && diffMs > 100) {
-    console.error("   [FAIL] Login timing difference exceeds threshold!");
+  console.log(`   [Bcrypt Cost: 10] Unknown email median (${SAMPLES} samples):  ${medianUnknown.toFixed(2)} ms`);
+  console.log(`   [Bcrypt Cost: 10] Wrong password median (${SAMPLES} samples): ${medianWrongPw.toFixed(2)} ms`);
+  console.log(`   Median ratio: ${ratio.toFixed(4)} (Threshold: <= 1.15)`);
+
+  if (ratio > 1.15) {
+    console.error(`   [FAIL] Login timing median ratio ${ratio.toFixed(4)} exceeds threshold 1.15!`);
     return false;
   }
-  console.log("   [PASS] Timing equalization verified (dummy hash active for unknown emails)");
+  console.log("   [PASS] Timing equalization verified (median ratio <= 1.15 with identical bcrypt cost 10)");
+  return true;
+}
+
+async function checkLoginLockout() {
+  console.log("\n-> 2b. Testing login lockout in database (Pack Risk T8: 5 failed attempts locks out)...");
+  const testEmail = "lockout_http_test@mezzala.test";
+  await appPool.query("DELETE FROM login_lockout WHERE email = $1", [testEmail]);
+
+  // Attempts 1 to 4: should return 401 invalid_credentials
+  for (let i = 1; i <= 4; i++) {
+    const res = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: testEmail, password: "WrongPassword123!" }),
+    });
+    if (res.status !== 401) {
+      console.error(`   [FAIL] Attempt ${i} returned status ${res.status}, expected 401`);
+      return false;
+    }
+  }
+
+  // Attempt 5: triggers lockout, still returns 401 for this request
+  const attempt5 = await fetch(`${BASE_URL}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: testEmail, password: "WrongPassword123!" }),
+  });
+  if (attempt5.status !== 401) {
+    console.error(`   [FAIL] Attempt 5 returned status ${attempt5.status}, expected 401`);
+    return false;
+  }
+
+  // Verify in database that lockout row exists with locked_until populated
+  const dbCheck = await appPool.query(
+    "SELECT failed_attempts, locked_until FROM login_lockout WHERE email = $1",
+    [testEmail]
+  );
+  if (!dbCheck.rows[0] || dbCheck.rows[0].failed_attempts < 5 || !dbCheck.rows[0].locked_until) {
+    console.error("   [FAIL] Lockout not persisted in database login_lockout table:", dbCheck.rows);
+    return false;
+  }
+  console.log(`   [PASS] Database row locked: failed_attempts=${dbCheck.rows[0].failed_attempts}, locked_until=${dbCheck.rows[0].locked_until}`);
+
+  // Attempt 6: locked out, must return 429 account_locked with bilingual payload
+  const attempt6 = await fetch(`${BASE_URL}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: testEmail, password: "WrongPassword123!" }),
+  });
+  const data6 = await attempt6.json();
+  if (attempt6.status !== 429 || data6.error !== "account_locked" || !data6.error_ar) {
+    console.error(`   [FAIL] Attempt 6 returned status ${attempt6.status}, payload:`, data6);
+    return false;
+  }
+  console.log("   [PASS] 6th attempt rejected with 429 account_locked (bilingual error)");
+
+  // Clean up
+  await appPool.query("DELETE FROM login_lockout WHERE email = $1", [testEmail]);
   return true;
 }
 
@@ -648,6 +723,7 @@ async function run() {
 
   results.push(await checkHttpAnonymous());
   results.push(await checkTimingEqualization());
+  results.push(await checkLoginLockout());
   results.push(await checkTenantRules());
   results.push(await checkDualTenantSeeding());
   results.push(await checkFailClosedDirectQuery());

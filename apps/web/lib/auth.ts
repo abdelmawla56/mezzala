@@ -12,52 +12,83 @@ import { who, tenantFor, type UserSession, type Role } from "./tg/core.ts";
 
 export { who, tenantFor };
 
-// Fixed bcrypt hash for timing equalization when email is not found in database
-const DUMMY_HASH = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
+// Bcrypt cost factor: 10 rounds for both real user passwords and dummy hash timing equalization
+export const BCRYPT_ROUNDS = 10;
+export const DUMMY_HASH = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy";
 
-const MAX_FAILED_ATTEMPTS = 5;
-const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
+export const MAX_FAILED_ATTEMPTS = 5;
+export const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
-interface AttemptRecord {
-  attempts: number;
-  lockoutUntil?: number;
-}
-
-const failedAttempts = new Map<string, AttemptRecord>();
-
-function getAttemptKey(email: string, ip: string): string {
-  return `${email.toLowerCase()}:${ip}`;
-}
-
-export function checkLockout(email: string, ip: string): { locked: boolean; remainingMs?: number } {
-  const key = getAttemptKey(email, ip);
-  const rec = failedAttempts.get(key);
-  if (!rec || !rec.lockoutUntil) return { locked: false };
-
-  const now = Date.now();
-  if (now < rec.lockoutUntil) {
-    return { locked: true, remainingMs: rec.lockoutUntil - now };
+/**
+ * Check if an email is locked out due to repeated failed attempts.
+ * Stored in database table `login_lockout` so it survives process restarts and multiple instances.
+ */
+export async function checkLockout(email: string): Promise<{ locked: boolean; remainingMs?: number }> {
+  try {
+    const res = await pool.query(
+      "SELECT failed_attempts, locked_until FROM login_lockout WHERE email = $1",
+      [email.toLowerCase().trim()]
+    );
+    if (!res.rows[0]) return { locked: false };
+    const row = res.rows[0];
+    if (row.locked_until) {
+      const lockedUntil = new Date(row.locked_until).getTime();
+      const now = Date.now();
+      if (now < lockedUntil) {
+        return { locked: true, remainingMs: lockedUntil - now };
+      }
+    }
+    return { locked: false };
+  } catch (err: any) {
+    console.error("checkLockout query error:", err.message);
+    return { locked: false };
   }
-
-  // Lockout expired, reset
-  failedAttempts.delete(key);
-  return { locked: false };
 }
 
-export function recordFailedAttempt(email: string, ip: string): void {
-  const key = getAttemptKey(email, ip);
-  const rec = failedAttempts.get(key) || { attempts: 0 };
-  rec.attempts += 1;
-
-  if (rec.attempts >= MAX_FAILED_ATTEMPTS) {
-    rec.lockoutUntil = Date.now() + LOCKOUT_DURATION_MS;
+/**
+ * Record a failed attempt in `login_lockout`.
+ * Automatically locks the account for LOCKOUT_DURATION_MS once MAX_FAILED_ATTEMPTS is reached.
+ */
+export async function recordFailedAttempt(email: string): Promise<{ locked: boolean; attempts: number }> {
+  const normEmail = email.toLowerCase().trim();
+  try {
+    const res = await pool.query(
+      `INSERT INTO login_lockout (email, failed_attempts, last_failed_at)
+       VALUES ($1, 1, now())
+       ON CONFLICT (email) DO UPDATE SET
+         failed_attempts = login_lockout.failed_attempts + 1,
+         last_failed_at = now()
+       RETURNING failed_attempts`,
+      [normEmail]
+    );
+    const attempts = res.rows[0]?.failed_attempts ?? 1;
+    if (attempts >= MAX_FAILED_ATTEMPTS) {
+      const lockedUntil = new Date(Date.now() + LOCKOUT_DURATION_MS);
+      await pool.query(
+        "UPDATE login_lockout SET locked_until = $1 WHERE email = $2",
+        [lockedUntil, normEmail]
+      );
+      return { locked: true, attempts };
+    }
+    return { locked: false, attempts };
+  } catch (err: any) {
+    console.error("recordFailedAttempt query error:", err.message);
+    return { locked: false, attempts: 1 };
   }
-
-  failedAttempts.set(key, rec);
 }
 
-export function resetFailedAttempts(email: string, ip: string): void {
-  failedAttempts.delete(getAttemptKey(email, ip));
+/**
+ * Reset failed attempts on successful authentication.
+ */
+export async function resetFailedAttempts(email: string): Promise<void> {
+  try {
+    await pool.query(
+      "UPDATE login_lockout SET failed_attempts = 0, locked_until = NULL WHERE email = $1",
+      [email.toLowerCase().trim()]
+    );
+  } catch (err: any) {
+    console.error("resetFailedAttempts query error:", err.message);
+  }
 }
 
 export function hashToken(token: string): string {
@@ -81,8 +112,8 @@ export async function signIn(
     return { success: false, error: "email_and_password_required", status: 400 };
   }
 
-  // Check rate limiting and lockout (Pack risk T8)
-  const lockout = checkLockout(email, ip);
+  // Check rate limiting and lockout from database (Pack risk T8)
+  const lockout = await checkLockout(email);
   if (lockout.locked) {
     return { success: false, error: "account_locked", status: 429 };
   }
@@ -96,23 +127,23 @@ export async function signIn(
   );
 
   if (res.rows.length === 0) {
-    // Unknown email: run dummy bcrypt compare to equalise timing with real passwords
+    // Unknown email: run dummy bcrypt compare (cost 10) to equalise timing with real passwords
     await bcrypt.compare(password, DUMMY_HASH);
-    recordFailedAttempt(email, ip);
+    await recordFailedAttempt(email);
     return { success: false, error: "invalid_credentials", status: 401 };
   }
 
   const userRow = res.rows[0];
 
-  // Compare password against stored hash
+  // Compare password against stored hash (both cost 10)
   const isValid = await bcrypt.compare(password, userRow.password_hash || "");
   if (!isValid) {
-    recordFailedAttempt(email, ip);
+    await recordFailedAttempt(email);
     return { success: false, error: "invalid_credentials", status: 401 };
   }
 
-  // Successful login: reset failed attempts
-  resetFailedAttempts(email, ip);
+  // Successful login: reset failed attempts in DB
+  await resetFailedAttempts(email);
 
   // Generate 32-byte cryptographically secure random token
   const token = randomBytes(32).toString("hex");

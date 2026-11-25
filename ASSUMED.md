@@ -29,3 +29,8 @@ Per Ground Rule 1:
   - `carry`: `start+end`
   - `take_on`: `start`
 - **Resolution:** All other terms have `location: null` and are not assigned coordinates unless explicitly stated by the pack.
+
+### 5. `tenantFor` Malformed / Unknown Tenant Strings ('garbage')
+- **Pack Source:** Developer Pack §5.2 "Tenancy Rules".
+- **Observation:** The pack specifies that exactly two tenants exist (`GCLUB` and `TEST-000`), and `TEST-000` is only entered when explicitly requested by an authorized role (`admin`, `qa_lead`, `annotator`, `analyst`). The pack is silent on malformed or unrecognized tenant strings such as `garbage`.
+- **Resolution:** `tenantFor` adopts a fail-closed policy: any requested value other than `TEST-000` defaults to `GCLUB` for all roles.

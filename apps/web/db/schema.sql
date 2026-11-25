@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS verify_state (
   used       boolean NOT NULL DEFAULT false
 );
 
+CREATE TABLE IF NOT EXISTS login_lockout (
+  email           text PRIMARY KEY,
+  failed_attempts int NOT NULL DEFAULT 0,
+  locked_until    timestamptz,
+  last_failed_at  timestamptz NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS audit_log (
   id         bigserial PRIMARY KEY,
   user_id    int REFERENCES users(id),
