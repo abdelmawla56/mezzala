@@ -46,6 +46,10 @@ const pool = new pg.Pool({
 
 const ADVISORY_LOCK = 7483921;
 
+const TAXONOMY_SPEC = JSON.parse(
+  readFileSync(path.resolve(__dirname, "../lib/tg/taxonomy.json"), "utf8")
+);
+
 const TENANTS = [
   { id: "GCLUB", name: "Golden Club", name_ar: "النادي الذهبي", is_test: false },
   { id: "TEST-000", name: "Test Tenant", name_ar: "نادي الاختبار", is_test: true },
@@ -388,16 +392,25 @@ async function main() {
     );
     const taxVerId = taxRes.rows[0].id;
 
-    console.log("   Seeding taxonomy terms (Pack §3.2 & §3.3):");
+    console.log("   Seeding taxonomy terms (Pack §3.2 & §3.3 from taxonomy.json):");
     let sortOrder = 1;
     for (const term of TAXONOMY_TERMS) {
+      const spec = TAXONOMY_SPEC.terms[term.code] || {};
+      const fieldsPayload = {
+        location: spec.location ?? null,
+        required: spec.required ?? term.fields.required ?? [],
+        optional: spec.optional ?? term.fields.optional ?? [],
+        rules: spec.rules ?? [],
+        value_sets: TAXONOMY_SPEC.value_sets,
+        roles: TAXONOMY_SPEC.roles,
+      };
       await client.query(
         `INSERT INTO taxonomy_term (taxonomy_version_id, code, kind, fields, label_en, label_ar, def_en, def_ar, sort_order)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          ON CONFLICT (taxonomy_version_id, code) DO NOTHING`,
-        [taxVerId, term.code, term.kind, JSON.stringify(term.fields), term.label_en, term.label_ar, term.def_en, term.def_ar, sortOrder++]
+        [taxVerId, term.code, term.kind, JSON.stringify(fieldsPayload), term.label_en, term.label_ar, term.def_en, term.def_ar, sortOrder++]
       );
-      console.log(`   [${term.kind.toUpperCase()}] code: "${term.code}" (fields: ${term.fields.required.length} req, ${(term.fields.optional || []).length} opt) — ${term.pack_ref}`);
+      console.log(`   [${term.kind.toUpperCase()}] code: "${term.code}" (loc: ${spec.location ?? "none"}, req: ${fieldsPayload.required.length}, opt: ${fieldsPayload.optional.length}) — ${term.pack_ref}`);
     }
     console.log(`   Total taxonomy terms seeded: ${TAXONOMY_TERMS.length}`);
 
