@@ -84,16 +84,18 @@ Per Ground Rule 1:
 - **Pass Opened After `in_review` (ASSUMED):**
   - The pack is silent on whether opening a new pass is permitted once a match reaches `'in_review'`.
   - Assumption: Opening a pass on a match whose current status is `'in_review'` transitions the match status back to `'tagging'` until all passes are submitted.
-- **Phase 4 Sign-Off Checklist (Pack §2.3 / §4.1):**
+- **Phase 4 Sign-Off Checklist (Pack section "What QA-passed means", snapshot.ts:47; Pack §2.3 / §4.1):**
   - **Blocking Items (Must all be satisfied before `match_signoff` with action `sign`):**
     1. `passes_submitted`: All passes on the match must be in `'submitted'` status (no passes in `'open'`).
-    2. `coverage_declared`: Coverage must be declared for the pass.
-    3. `counting_assigned`: Spot-check counting assignments must be assigned and completed.
-    4. `queue_empty`: Media worker queue jobs for match assets must be completed.
-    5. `adjudications_closed`: All open adjudications on the match must be resolved.
-    6. `sampling_policy`: An active two-signer `qa_sample_policy` must exist.
-  - **Non-Blocking Items:**
+    2. `coverage_declared`: Coverage must be declared for every pass on the match (`tg_coverage`).
+    3. `counting_assigned`: Every covered `(side, period, term)` cell has a counting pass assigned in `counting_assignment` (latest row per cell wins; not a spot-check).
+    4. `queue_empty`: A QA decision exists on every revision of the COUNTING passes (effectively 100% review; citing pack section "What QA-passed means", `snapshot.ts:47`). It is not about the media worker queue.
+    5. `adjudications_closed`: All open adjudications on the match are resolved / closed.
+    6. `sampling_policy`: An active two-signer `qa_sample_policy` row must exist in the database to sign; its rates are never read during sign-off evaluation.
+  - **Non-Blocking Items (Reported in checklist snapshot for information, but non-blocking at sign-off):**
     1. `minors_declared`: Minors status is tracked and enforced during lineup save, but its presence is non-blocking at final match sign-off.
+  - **Explicit Non-Requirements:**
+    1. `Agreement`: Agreement run calculations (`agreement_run`) are NOT a sign-off requirement.
 - **Append-Only Immutability:** Each status transition inserts a new record into `tg_match_status` with `created_at = NOW()`. Current match status is resolved as the latest record ordered by `id DESC`.
 
 ### 12. Phase 3c Admin Operations Roles & Rules

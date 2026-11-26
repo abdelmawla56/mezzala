@@ -31,6 +31,7 @@ import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { assertNoDebris } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const envPath = path.resolve(__dirname, "../.env.local");
@@ -116,6 +117,7 @@ async function run() {
   try {
     // 0. Pre-run table counts and tracking IDs
     countsBefore = await getTableCounts(ownerClient);
+    assertNoDebris(countsBefore);
     const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
@@ -145,13 +147,29 @@ async function run() {
     const oppTeamId = teamRes.data.id;
     console.log(`   [PASS] team.add -> 200 (team_id: ${oppTeamId})`);
 
+    const homeTeamRes = await postOp(qaLeadCookie, "team.add", {
+      code: `FLOW_HOME_${Date.now()}`,
+      name: "FLOW_CHECK_HOME_TEAM",
+      name_ar: "الفريق المضيف",
+      is_tenant_team: true,
+    });
+    if (homeTeamRes.status !== 200) throw new Error(`team.add (home) failed: ${JSON.stringify(homeTeamRes)}`);
+    const homeTeamId = homeTeamRes.data.id;
+
+    // match.save with a team id that does not exist -> 404 (not a 500 from the FK)
+    const badTeam = await postOp(qaLeadCookie, "match.save", {
+      code: `FLOW_BADTEAM_${Date.now()}`, match_date: "2026-12-15", home_team_id: 999999, away_team_id: oppTeamId, force: true,
+    });
+    if (badTeam.status !== 404) throw new Error(`match.save unknown team expected 404, got ${JSON.stringify(badTeam)}`);
+    console.log("   [PASS] match.save with unknown team -> 404 not_found");
+
     // 1.2 match.save
     const matchCode = `FLOW_CHECK_MATCH_${Date.now()}`;
     const matchRes = await postOp(qaLeadCookie, "match.save", {
       code: matchCode,
       match_date: "2026-12-15",
       competition: "Flow League",
-      home_team_id: 1, // GCLUB
+      home_team_id: homeTeamId,
       away_team_id: oppTeamId,
       force: true,
     });
@@ -334,7 +352,7 @@ async function run() {
       code: precMatchCode,
       match_date: "2026-12-16",
       competition: "Prec Cup",
-      home_team_id: 1,
+      home_team_id: homeTeamId,
       away_team_id: oppTeamId,
       force: true,
     });
@@ -490,6 +508,100 @@ async function run() {
     }
     console.log(`   [PASS] All ${POST_ROLE_TESTS.length} POST ops strictly enforce 403 Forbidden for unauthorized roles`);
 
+    console.log("\n-> 4b. Verifying Admin Ops Evidence (template.save, taxonomy.freeze, invite, assign, unassign, profile.note)");
+
+    // 4b.1 template.save: 400 invalid_term_code
+    const tBadTerm = await postOp(qaLeadCookie, "template.save", {
+      name: "FLOW_TEMPLATE_BAD",
+      expected_rev: 0,
+      layout_json: { term: "nonexistent_term_xyz" },
+    });
+    if (tBadTerm.status !== 400 || tBadTerm.data.error !== "invalid_term_code") {
+      throw new Error(`template.save invalid_term_code expected 400, got ${JSON.stringify(tBadTerm)}`);
+    }
+    console.log("   [PASS] template.save: invalid term code -> 400 invalid_term_code");
+
+    // 4b.2 template.save: 409 conflict on stale expected_rev
+    const tConflict = await postOp(qaLeadCookie, "template.save", {
+      name: "FLOW_TEMPLATE_CONF",
+      expected_rev: 99,
+      layout_json: { term: "pass" },
+    });
+    if (tConflict.status !== 409 || tConflict.data.error !== "conflict") {
+      throw new Error(`template.save 409 expected, got ${JSON.stringify(tConflict)}`);
+    }
+    console.log("   [PASS] template.save: stale expected_rev -> 409 conflict");
+
+    // 4b.3 template.save: happy path
+    const tValid = await postOp(qaLeadCookie, "template.save", {
+      name: "FLOW_TEMPLATE_VALID",
+      expected_rev: 0,
+      layout_json: { term: "pass" },
+    });
+    if (tValid.status !== 200 || !tValid.data.version_id) {
+      throw new Error(`template.save happy path failed: ${JSON.stringify(tValid)}`);
+    }
+    console.log(`   [PASS] template.save: happy path saved template_id=${tValid.data.tag_template_id} rev=${tValid.data.version}`);
+
+    // 4b.4 taxonomy.freeze: 400 already_frozen (since taxonomy is already frozen)
+    const tfFrozen = await postOp(qaLeadCookie, "taxonomy.freeze", {});
+    if (tfFrozen.status !== 400 || tfFrozen.data.error !== "already_frozen") {
+      throw new Error(`taxonomy.freeze expected 400 already_frozen, got ${JSON.stringify(tfFrozen)}`);
+    }
+    console.log("   [PASS] taxonomy.freeze: already frozen -> 400 already_frozen");
+
+    // 4b.5 invite: happy path, raw token returned once, assert raw token is NOT in DB column or logs
+    const inviteRes = await postOp(adminCookie, "invite", {
+      email: "flow_admin_invite@mezzala.test",
+      role: "annotator",
+    });
+    if (inviteRes.status !== 200 || !inviteRes.data.token) {
+      throw new Error(`invite happy path failed: ${JSON.stringify(inviteRes)}`);
+    }
+    const rawInviteToken = inviteRes.data.token;
+    const inviteDb = await ownerClient.query("SELECT * FROM tg_invite WHERE id = $1", [inviteRes.data.id]);
+    if (inviteDb.rows.length === 0) throw new Error("Invite row not found in db");
+    const invRow = inviteDb.rows[0];
+    if (invRow.token_hash === rawInviteToken) {
+      throw new Error("FAIL: Raw token stored directly in database instead of SHA-256 hash!");
+    }
+    for (const [k, v] of Object.entries(invRow)) {
+      if (String(v).includes(rawInviteToken)) {
+        throw new Error(`FAIL: Raw invite token found in column ${k}!`);
+      }
+    }
+    console.log("   [PASS] invite: token returned once to client, ONLY sha256 stored in DB, no raw token in any column");
+
+    // 4b.6 assign & unassign
+    const assignRes = await postOp(qaLeadCookie, "assign", {
+      match_id: matchId,
+      user_id: 3,
+      role: "annotator",
+      workload_hours: 3.5,
+    });
+    if (assignRes.status !== 200 || !assignRes.data.id) {
+      throw new Error(`assign happy path failed: ${JSON.stringify(assignRes)}`);
+    }
+    console.log(`   [PASS] assign: assigned user 3 to match ${matchId} (workload: 3.5h)`);
+
+    const unassignRes = await postOp(qaLeadCookie, "unassign", {
+      assignment_id: assignRes.data.id,
+    });
+    if (unassignRes.status !== 200 || !unassignRes.data.unassigned) {
+      throw new Error(`unassign happy path failed: ${JSON.stringify(unassignRes)}`);
+    }
+    console.log(`   [PASS] unassign: successfully unassigned assignment ${assignRes.data.id}`);
+
+    // 4b.7 profile.note
+    const noteRes = await postOp(qaLeadCookie, "profile.note", {
+      user_id: 3,
+      note: "Tagging flow check verified note",
+    });
+    if (noteRes.status !== 200 || noteRes.data.notes !== "Tagging flow check verified note") {
+      throw new Error(`profile.note happy path failed: ${JSON.stringify(noteRes)}`);
+    }
+    console.log("   [PASS] profile.note: note recorded on tagger profile");
+
     console.log("\nALL Phase 3b and 3c tagging flows verified successfully!");
   } finally {
     console.log("\n-> Cleaning up fixtures and asserting database row count invariance...");
@@ -569,6 +681,11 @@ async function run() {
       `);
       await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'FLOW_%'");
       await ownerClient.query("DELETE FROM tg_team WHERE name LIKE 'FLOW_%'");
+      await ownerClient.query("DELETE FROM tag_template_version WHERE tag_template_id IN (SELECT id FROM tag_template WHERE name LIKE 'FLOW_%')");
+      await ownerClient.query("DELETE FROM tag_template WHERE name LIKE 'FLOW_%'");
+      await ownerClient.query("DELETE FROM tg_invite WHERE email LIKE 'flow_%'");
+      await ownerClient.query("DELETE FROM tg_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_%')");
+      await ownerClient.query("DELETE FROM tagger_profile WHERE user_id = 3");
 
       if (maxAuditId !== undefined) {
         await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);

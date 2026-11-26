@@ -742,6 +742,16 @@ export async function saveMatch(
       return { status: 400, error: "invalid_request", error_ar: "تاريخ المباراة والفريقان مطلوبان" };
     }
 
+    // Both teams must exist in this tenant (otherwise the FK would surface as a 500).
+    const teamCheck = await c.query(
+      "SELECT id FROM tg_team WHERE club_id = $1 AND id = ANY($2::int[])",
+      [clubId, [body.home_team_id, body.away_team_id]]
+    );
+    const foundTeams = new Set(teamCheck.rows.map((r: any) => r.id));
+    if (!foundTeams.has(Number(body.home_team_id)) || !foundTeams.has(Number(body.away_team_id))) {
+      return { status: 404, error: "not_found", error_ar: "الفريق غير موجود" };
+    }
+
     // 409 duplicate check unless force: true
     if (!body.force) {
       let dupQuery = `

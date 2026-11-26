@@ -61,6 +61,7 @@ const ownerPool = new pg.Pool({ connectionString: DATABASE_URL_OWNER, max: 3 });
 import { withTenant, tenantFor } from "../lib/db/with-tenant.ts";
 import { assertRuntimeRole, resetRoleGuardForTesting } from "../lib/db.ts";
 import { DUMMY_HASH } from "../lib/auth.ts";
+import { assertNoDebris } from "./db-baseline-check.mjs";
 
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3600";
 const STATED_MIN_DUAL_TABLES = 25;
@@ -158,8 +159,9 @@ async function checkTimingEqualization() {
   const unknownTimes = [];
   const wrongPwTimes = [];
 
-  // 1. Unknown email measurements (30 samples)
+  // Interleaved measurements (30 samples each) to eliminate temporal skew and pool drift
   for (let i = 0; i < SAMPLES; i++) {
+    // 1. Unknown email
     const t0 = performance.now();
     await fetch(`${BASE_URL}/api/auth/login`, {
       method: "POST",
@@ -167,19 +169,16 @@ async function checkTimingEqualization() {
       body: JSON.stringify({ email: `nonexistent_${Date.now()}_${i}@test.com`, password: "WrongPassword123!" }),
     });
     unknownTimes.push(performance.now() - t0);
-  }
 
-  // 2. Known email, wrong password measurements (30 samples)
-  // Clear lockout counter before each attempt so bcrypt runs on every sample without triggering 429
-  for (let i = 0; i < SAMPLES; i++) {
+    // 2. Known email, wrong password (reset lockout count before attempt)
     await appPool.query("DELETE FROM login_lockout WHERE email = 'coach@mezzala.test'");
-    const t0 = performance.now();
+    const t1 = performance.now();
     await fetch(`${BASE_URL}/api/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email: "coach@mezzala.test", password: "WrongPassword123!" }),
     });
-    wrongPwTimes.push(performance.now() - t0);
+    wrongPwTimes.push(performance.now() - t1);
   }
   await appPool.query("DELETE FROM login_lockout WHERE email = 'coach@mezzala.test'");
 
@@ -367,15 +366,19 @@ async function checkTenantRules() {
     console.log(`   [PASS] Annotator without request defaults to GCLUB (club='${annotatorDefaultOut.club}')`);
   }
 
-  // Test role restriction on /api/qa: annotator is not allowed on QA (only admin, qa_lead, coach, td, analyst)
-  const qaRefusal = await fetch(`${BASE_URL}/api/qa?op=home`, {
+  // Pack Table 4.2 (QA ops): annotator IS allowed on GET home/queue/item/adjudications/run,
+  // and refused on policy/sources/agreement/signoff/snapshot. Roles are enforced per op, not per route.
+  const qaHome = await fetch(`${BASE_URL}/api/qa?op=home`, {
     headers: { Cookie: annotatorCookie },
   });
-  if (qaRefusal.status !== 403) {
-    console.error(`   [FAIL] Annotator accessing /api/qa got status ${qaRefusal.status}, expected 403`);
+  const qaPolicy = await fetch(`${BASE_URL}/api/qa?op=policy`, {
+    headers: { Cookie: annotatorCookie },
+  });
+  if (qaHome.status !== 200 || qaPolicy.status !== 403) {
+    console.error(`   [FAIL] Annotator /api/qa per-op roles: home=${qaHome.status} (want 200), policy=${qaPolicy.status} (want 403)`);
     passed = false;
   } else {
-    console.log("   [PASS] Annotator accessing /api/qa returned 403 Forbidden");
+    console.log("   [PASS] Annotator /api/qa per-op roles: op=home 200, op=policy 403 (Table 4.2)");
   }
 
   return passed;
@@ -762,6 +765,7 @@ async function run() {
 
   try {
     countsBefore = await getTableCounts(ownerClient);
+    assertNoDebris(countsBefore);
     const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
@@ -789,7 +793,7 @@ async function run() {
     console.log("===============================================================");
 
     if (!allPassed) {
-      process.exit(1);
+      process.exitCode = 1; // do not process.exit() here: the finally block must still clean up
     }
   } finally {
     console.log("\n-> Cleaning up test fixtures and verifying database row count invariance...");

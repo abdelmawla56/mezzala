@@ -10,6 +10,7 @@ import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { assertNoDebris } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const envPath = path.resolve(__dirname, "../.env.local");
@@ -82,6 +83,7 @@ async function run() {
   try {
     // 0. Record pre-run table counts and tracking IDs
     countsBefore = await getTableCounts(ownerClient);
+    assertNoDebris(countsBefore);
     const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");

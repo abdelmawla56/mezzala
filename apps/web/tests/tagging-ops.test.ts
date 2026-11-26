@@ -56,6 +56,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
   let analystAnnotationId: number;
   let gclubModelAnnotationId: number;
   let p3bMatchId: number;
+  let fxHomeTeamId: number;
+  let fxAwayTeamId: number;
 
   beforeAll(async () => {
     // 1. Fetch seeded users for each role and create active sessions
@@ -82,6 +84,13 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
 
     // 2. Setup test fixture data in GCLUB
     await withTenant(pool, "GCLUB", async (c) => {
+      const fxTeams = await c.query(
+        `INSERT INTO tg_team (club_id, name, name_ar, code, is_tenant_team)
+         VALUES ('GCLUB', 'FX Home', 'FX Home', 'FLOW_TEAM_FX_HOME', true), ('GCLUB', 'FX Away', 'FX Away', 'FLOW_TEAM_FX_AWAY', false)
+         RETURNING id`
+      );
+      fxHomeTeamId = fxTeams.rows[0].id;
+      fxAwayTeamId = fxTeams.rows[1].id;
       // Empty valid match
       const emptyMatch = await c.query(
         `INSERT INTO tg_match (club_id, code, match_date, competition)
@@ -197,42 +206,33 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
       const owner = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 1 });
       try {
         await owner.query("SET session_replication_role = replica;");
-        const matchIds = [gclubMatchId, gclubEmptyMatchId, test000MatchId].filter(Boolean);
-        if (matchIds.length > 0) {
-          const idsList = matchIds.join(",");
-          await owner.query(`
-            DELETE FROM annotation_revision WHERE annotation_id IN (
-              SELECT id FROM annotation WHERE match_id IN (${idsList})
-            )
-          `);
-          await owner.query(`DELETE FROM annotation WHERE match_id IN (${idsList})`);
-          await owner.query(`
-            DELETE FROM sync_anchor WHERE sync_set_id IN (
-              SELECT id FROM sync_set WHERE match_id IN (${idsList})
-            )
-          `);
-          await owner.query(`DELETE FROM sync_set WHERE match_id IN (${idsList})`);
-          await owner.query(`DELETE FROM tagging_pass WHERE match_id IN (${idsList})`);
-          await owner.query(`DELETE FROM tg_assignment WHERE match_id IN (${idsList})`);
-          await owner.query(`DELETE FROM tg_lineup WHERE match_id IN (${idsList})`);
-          await owner.query(`DELETE FROM tg_timeline WHERE match_id IN (${idsList})`);
-          await owner.query(`DELETE FROM tg_direction WHERE match_id IN (${idsList})`);
-          await owner.query(`DELETE FROM tg_minors WHERE match_id IN (${idsList})`);
-          await owner.query(`DELETE FROM tg_match WHERE id IN (${idsList})`);
-        }
-        await owner.query("DELETE FROM tg_lineup WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_MATCH_%' OR code LIKE 'DUP_TEST_%')");
-        await owner.query("DELETE FROM tg_timeline WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_MATCH_%' OR code LIKE 'DUP_TEST_%')");
-        await owner.query("DELETE FROM tg_direction WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_MATCH_%' OR code LIKE 'DUP_TEST_%')");
-        await owner.query("DELETE FROM tg_minors WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_MATCH_%' OR code LIKE 'DUP_TEST_%')");
-        await owner.query(`
-          DELETE FROM sync_anchor WHERE sync_set_id IN (
-            SELECT id FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_MATCH_%' OR code LIKE 'DUP_TEST_%')
-          )
-        `);
-        await owner.query("DELETE FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_MATCH_%' OR code LIKE 'DUP_TEST_%')");
-        await owner.query("DELETE FROM tg_match WHERE code LIKE 'DUP_TEST_%' OR code LIKE 'FLOW_MATCH_%'");
-        await owner.query("DELETE FROM tg_team WHERE code LIKE 'FLOW_TEAM_%'");
-        await owner.query("DELETE FROM audit_log WHERE entity IN ('match', 'team', 'lineup', 'minors', 'timeline', 'direction', 'sync')");
+        await owner.query("DELETE FROM annotation_revision");
+        await owner.query("DELETE FROM annotation");
+        await owner.query("DELETE FROM sync_anchor");
+        await owner.query("DELETE FROM sync_set");
+        await owner.query("DELETE FROM counting_assignment");
+        await owner.query("DELETE FROM tg_coverage");
+        await owner.query("DELETE FROM tagging_pass");
+        await owner.query("DELETE FROM tg_assignment");
+        await owner.query("DELETE FROM tg_lineup");
+        await owner.query("DELETE FROM tg_timeline");
+        await owner.query("DELETE FROM tg_direction");
+        await owner.query("DELETE FROM tg_minors");
+        await owner.query("DELETE FROM tg_match_status");
+        await owner.query("DELETE FROM match_signoff");
+        await owner.query("DELETE FROM rights_record");
+        await owner.query("DELETE FROM media_asset");
+        await owner.query("DELETE FROM media_exclusion");
+        await owner.query("DELETE FROM tg_match");
+        await owner.query("DELETE FROM tg_team");
+        await owner.query("DELETE FROM tag_template_version");
+        await owner.query("DELETE FROM tag_template");
+        await owner.query("DELETE FROM tg_invite");
+        await owner.query("DELETE FROM tagger_profile");
+        await owner.query("DELETE FROM login_lockout");
+        await owner.query("DELETE FROM audit_log");
+        await owner.query("DELETE FROM sessions");
+        await owner.query("UPDATE taxonomy_version SET status = 'frozen' WHERE id = 1");
         await owner.query("SET session_replication_role = DEFAULT;");
       } catch (err: any) {
         console.warn("Cleanup error in tagging-ops.test.ts:", err.message);
@@ -654,8 +654,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
           code: `MINORS_TEST_${Date.now()}`,
           match_date: "2026-11-25",
           competition: "Youth Cup",
-          home_team_id: 1,
-          away_team_id: 2,
+          home_team_id: fxHomeTeamId,
+          away_team_id: fxAwayTeamId,
           force: true,
         }),
       }));
@@ -984,8 +984,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
           code: `P3B_MATCH_${Date.now()}`,
           match_date: `2026-12-${Math.floor(Math.random() * 20 + 1)}`,
           competition: "Phase 3b League",
-          home_team_id: 1,
-          away_team_id: 2,
+          home_team_id: fxHomeTeamId,
+          away_team_id: fxAwayTeamId,
           force: true,
         }),
       }));
@@ -1107,8 +1107,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `SIGNED_MATCH_${Date.now()}`,
             match_date: "2026-11-20",
             competition: "Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -1158,8 +1158,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `MINORS_MISSING_${Date.now()}`,
             match_date: "2026-11-20",
             competition: "Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -1191,8 +1191,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `LINEUP_MISSING_${Date.now()}`,
             match_date: "2026-11-20",
             competition: "Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -1229,8 +1229,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `MEDIA_MISSING_${Date.now()}`,
             match_date: "2026-11-20",
             competition: "Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -1277,8 +1277,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `KICKOFF_MISSING_${Date.now()}`,
             match_date: "2026-11-20",
             competition: "Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -1706,8 +1706,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `COV_SUB_MATCH_${Date.now()}`,
             match_date: "2026-11-28",
             competition: "Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -1844,8 +1844,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `TWO_PASSES_${Date.now()}`,
             match_date: "2026-11-29",
             competition: "Dual Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -1967,8 +1967,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `E2E_3B_${Date.now()}`,
             match_date: "2026-11-28",
             competition: "E2E Trophy",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));
@@ -2149,8 +2149,8 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
             code: `CONCUR_OPEN_${Date.now()}`,
             match_date: "2026-11-30",
             competition: "Concur Cup",
-            home_team_id: 1,
-            away_team_id: 2,
+            home_team_id: fxHomeTeamId,
+            away_team_id: fxAwayTeamId,
             force: true,
           }),
         }));

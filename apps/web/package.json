@@ -9,7 +9,7 @@
     "start": "next start",
     "db:setup": "node scripts/db-migrate.mjs && node scripts/db-seed.mjs",
     "check:rls": "node scripts/tenant-leak-check.mjs",
-    "check:all": "node scripts/tenant-leak-check.mjs && node scripts/tagging-check.mjs && node scripts/tagging-flow-check.mjs && node scripts/qa-ai-check.mjs && node scripts/video-check.mjs && node scripts/api-check.mjs && npx tsc --noEmit && npm run build",
+    "check:all": "node scripts/db-baseline-check.mjs && node scripts/tenant-leak-check.mjs && node scripts/tagging-check.mjs && node scripts/tagging-flow-check.mjs && node scripts/qa-check.mjs && node scripts/qa-ai-check.mjs && node scripts/video-check.mjs && node scripts/api-check.mjs && npx tsc --noEmit && npm run build",
     "test": "vitest run"
   },
   "dependencies": {

@@ -130,6 +130,11 @@ export async function signIn(
     // Unknown email: run dummy bcrypt compare (cost 10) to equalise timing with real passwords
     await bcrypt.compare(password, DUMMY_HASH);
     await recordFailedAttempt(email);
+    await pool.query(
+      `INSERT INTO audit_log (user_id, club_id, action, entity, entity_id)
+       VALUES (NULL, NULL, 'LOGIN_FAILED', 'users', $1)`,
+      [email]
+    ).catch(() => {});
     return { success: false, error: "invalid_credentials", status: 401 };
   }
 
@@ -139,6 +144,11 @@ export async function signIn(
   const isValid = await bcrypt.compare(password, userRow.password_hash || "");
   if (!isValid) {
     await recordFailedAttempt(email);
+    await pool.query(
+      `INSERT INTO audit_log (user_id, club_id, action, entity, entity_id)
+       VALUES ($1, NULL, 'LOGIN_FAILED', 'users', $2)`,
+      [userRow.id, email]
+    ).catch(() => {});
     return { success: false, error: "invalid_credentials", status: 401 };
   }
 

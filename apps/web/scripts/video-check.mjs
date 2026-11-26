@@ -2,11 +2,14 @@
 /**
  * scripts/video-check.mjs
  * Validates /api/media endpoint under Pack Phase 1 rules.
+ * Enforces zero debris and table count invariance.
  */
 
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { assertNoDebris, getTableCounts } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const envPath = path.resolve(__dirname, "../.env.local");
@@ -27,49 +30,102 @@ function loadEnv(filePath) {
 
 loadEnv(envPath);
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3600";
+const ownerPool = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 2 });
+
+function assertCountsMatch(before, after) {
+  const diffs = [];
+  for (const table of Object.keys(before)) {
+    if (before[table] !== after[table]) {
+      diffs.push(`${table}: before=${before[table]}, after=${after[table]} (diff: ${after[table] - before[table]})`);
+    }
+  }
+  if (diffs.length > 0) {
+    throw new Error(`Database row counts differed after video-check run!\n  ${diffs.join("\n  ")}`);
+  }
+}
 
 async function run() {
   console.log("=== Running video-check.mjs (Phase 1 API) ===");
 
-  // 1. Anonymous GET -> 401
-  const anonRes = await fetch(`${BASE_URL}/api/media?op=status`);
-  if (anonRes.status !== 401) {
-    throw new Error(`Anonymous access returned ${anonRes.status}, expected 401`);
+  const ownerClient = await ownerPool.connect();
+  let countsBefore;
+  let maxAuditId;
+  let initialTokens = [];
+
+  try {
+    countsBefore = await getTableCounts(ownerClient);
+    assertNoDebris(countsBefore);
+
+    const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
+    maxAuditId = Number(auditRes.rows[0].max);
+    const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
+    initialTokens = sessRes.rows.map((r) => r.token_hash);
+
+    // 1. Anonymous GET -> 401
+    const anonRes = await fetch(`${BASE_URL}/api/media?op=status`);
+    if (anonRes.status !== 401) {
+      throw new Error(`Anonymous access returned ${anonRes.status}, expected 401`);
+    }
+    console.log("   [PASS] Anonymous GET /api/media -> 401 Unauthorized");
+
+    // 2. Sign in as coach
+    const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "coach@mezzala.test", password: "Password123!" }),
+    });
+    const cookie = loginRes.headers.get("set-cookie")?.split(";")[0] || "";
+
+    // 3. Authenticated without op -> 400 missing_op
+    const noOp = await fetch(`${BASE_URL}/api/media`, {
+      headers: { Cookie: cookie },
+    });
+    const noOpData = await noOp.json();
+    if (noOp.status !== 400 || noOpData.error !== "missing_op") {
+      throw new Error(`Expected 400 missing_op, got ${noOp.status}`);
+    }
+    console.log("   [PASS] Authenticated GET without op -> 400 missing_op");
+
+    // 4. Authenticated with op -> 501 not_implemented (Phase 1 stub)
+    const opRes = await fetch(`${BASE_URL}/api/media?op=status&asset_id=1`, {
+      headers: { Cookie: cookie },
+    });
+    const opData = await opRes.json();
+    if (opRes.status !== 501 || opData.error !== "not_implemented") {
+      throw new Error(`Expected 501 not_implemented, got ${opRes.status}`);
+    }
+    console.log("   [PASS] Authenticated GET with op -> 501 not_implemented (Phase 1 stub)");
+
+    console.log("ALL video-check.mjs CHECKS PASSED!");
+  } finally {
+    try {
+      await ownerClient.query("SET session_replication_role = replica;");
+      if (maxAuditId !== undefined) {
+        await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+      }
+      if (initialTokens.length > 0) {
+        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+      } else {
+        await ownerClient.query("DELETE FROM sessions");
+      }
+      await ownerClient.query("DELETE FROM login_lockout");
+      await ownerClient.query("SET session_replication_role = DEFAULT;");
+    } catch (e) {
+      console.error("Cleanup error:", e.message);
+    }
+
+    const countsAfter = await getTableCounts(ownerClient);
+    ownerClient.release();
+    if (countsBefore) {
+      assertCountsMatch(countsBefore, countsAfter);
+      console.log(`   [PASS] Table row counts before and after are identical across all ${Object.keys(countsBefore).length} tables`);
+    }
+    await ownerPool.end();
   }
-  console.log("   [PASS] Anonymous GET /api/media -> 401 Unauthorized");
-
-  // 2. Sign in as coach
-  const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "coach@mezzala.test", password: "Password123!" }),
-  });
-  const cookie = loginRes.headers.get("set-cookie")?.split(";")[0] || "";
-
-  // 3. Authenticated without op -> 400 missing_op
-  const noOp = await fetch(`${BASE_URL}/api/media`, {
-    headers: { Cookie: cookie },
-  });
-  const noOpData = await noOp.json();
-  if (noOp.status !== 400 || noOpData.error !== "missing_op") {
-    throw new Error(`Expected 400 missing_op, got ${noOp.status}`);
-  }
-  console.log("   [PASS] Authenticated GET without op -> 400 missing_op");
-
-  // 4. Authenticated with op -> 501 not_implemented (Phase 1 stub)
-  const opRes = await fetch(`${BASE_URL}/api/media?op=status&asset_id=1`, {
-    headers: { Cookie: cookie },
-  });
-  const opData = await opRes.json();
-  if (opRes.status !== 501 || opData.error !== "not_implemented") {
-    throw new Error(`Expected 501 not_implemented, got ${opRes.status}`);
-  }
-  console.log("   [PASS] Authenticated GET with op -> 501 not_implemented (Phase 1 stub)");
-
-  console.log("ALL video-check.mjs CHECKS PASSED!");
 }
 
-run().catch((err) => {
+run().catch(async (err) => {
   console.error(err);
+  await ownerPool.end().catch(() => {});
   process.exit(1);
 });

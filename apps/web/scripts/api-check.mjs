@@ -6,11 +6,14 @@
  * - Strict Content-Type on mutating requests
  * - Bilingual error payload
  * - Forged x-club-id header is ignored
+ * Enforces zero debris and table count invariance.
  */
 
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import pg from "pg";
+import { assertNoDebris, getTableCounts } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const envPath = path.resolve(__dirname, "../.env.local");
@@ -31,47 +34,100 @@ function loadEnv(filePath) {
 
 loadEnv(envPath);
 const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3600";
+const ownerPool = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 2 });
+
+function assertCountsMatch(before, after) {
+  const diffs = [];
+  for (const table of Object.keys(before)) {
+    if (before[table] !== after[table]) {
+      diffs.push(`${table}: before=${before[table]}, after=${after[table]} (diff: ${after[table] - before[table]})`);
+    }
+  }
+  if (diffs.length > 0) {
+    throw new Error(`Database row counts differed after api-check run!\n  ${diffs.join("\n  ")}`);
+  }
+}
 
 async function run() {
   console.log("=== Running api-check.mjs (Rule 5 & API Shape) ===");
 
-  // 1. Sign in as admin
-  const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email: "admin@mezzala.test", password: "Password123!" }),
-  });
-  const cookie = loginRes.headers.get("set-cookie")?.split(";")[0] || "";
+  const ownerClient = await ownerPool.connect();
+  let countsBefore;
+  let maxAuditId;
+  let initialTokens = [];
 
-  const routes = ["/api/tagging", "/api/qa", "/api/media", "/api/playlists"];
+  try {
+    countsBefore = await getTableCounts(ownerClient);
+    assertNoDebris(countsBefore);
 
-  for (const r of routes) {
-    // 2. Check Cache-Control: private, no-store
-    const res = await fetch(`${BASE_URL}${r}?op=test`, {
-      headers: { Cookie: cookie },
-    });
-    const cc = res.headers.get("cache-control") || "";
-    if (!cc.includes("no-store") || !cc.includes("private")) {
-      throw new Error(`Route ${r} missing Cache-Control: private, no-store (got: ${cc})`);
-    }
+    const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
+    maxAuditId = Number(auditRes.rows[0].max);
+    const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
+    initialTokens = sessRes.rows.map((r) => r.token_hash);
 
-    // 3. Mutating request without application/json -> 415
-    const textPost = await fetch(`${BASE_URL}${r}`, {
+    // 1. Sign in as admin
+    const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
       method: "POST",
-      headers: { Cookie: cookie, "Content-Type": "text/plain" },
-      body: "plain text",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "admin@mezzala.test", password: "Password123!" }),
     });
-    if (textPost.status !== 415) {
-      throw new Error(`Route ${r} without application/json returned ${textPost.status}, expected 415`);
-    }
-  }
+    const cookie = loginRes.headers.get("set-cookie")?.split(";")[0] || "";
 
-  console.log("   [PASS] All routes return Cache-Control: private, no-store");
-  console.log("   [PASS] All routes enforce Content-Type: application/json on mutating requests");
-  console.log("ALL api-check.mjs CHECKS PASSED!");
+    const routes = ["/api/tagging", "/api/qa", "/api/media", "/api/playlists"];
+
+    for (const r of routes) {
+      // 2. Check Cache-Control: private, no-store
+      const res = await fetch(`${BASE_URL}${r}?op=test`, {
+        headers: { Cookie: cookie },
+      });
+      const cc = res.headers.get("cache-control") || "";
+      if (!cc.includes("no-store") || !cc.includes("private")) {
+        throw new Error(`Route ${r} missing Cache-Control: private, no-store (got: ${cc})`);
+      }
+
+      // 3. Mutating request without application/json -> 415
+      const textPost = await fetch(`${BASE_URL}${r}`, {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "text/plain" },
+        body: "plain text",
+      });
+      if (textPost.status !== 415) {
+        throw new Error(`Route ${r} without application/json returned ${textPost.status}, expected 415`);
+      }
+    }
+
+    console.log("   [PASS] All routes return Cache-Control: private, no-store");
+    console.log("   [PASS] All routes enforce Content-Type: application/json on mutating requests");
+    console.log("ALL api-check.mjs CHECKS PASSED!");
+  } finally {
+    try {
+      await ownerClient.query("SET session_replication_role = replica;");
+      if (maxAuditId !== undefined) {
+        await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+      }
+      if (initialTokens.length > 0) {
+        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+      } else {
+        await ownerClient.query("DELETE FROM sessions");
+      }
+      await ownerClient.query("DELETE FROM login_lockout");
+      await ownerClient.query("SET session_replication_role = DEFAULT;");
+    } catch (e) {
+      console.error("Cleanup error:", e.message);
+    }
+
+    const countsAfter = await getTableCounts(ownerClient);
+    ownerClient.release();
+    if (countsBefore) {
+      assertCountsMatch(countsBefore, countsAfter);
+      console.log(`   [PASS] Table row counts before and after are identical across all ${Object.keys(countsBefore).length} tables`);
+    }
+    await ownerPool.end();
+  }
 }
 
-run().catch((err) => {
+run().catch(async (err) => {
   console.error(err);
+  await ownerPool.end().catch(() => {});
   process.exit(1);
 });
