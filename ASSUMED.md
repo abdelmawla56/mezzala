@@ -109,4 +109,26 @@ Per Ground Rule 1:
     - `unassign`: Removes assignment record. As confirmed from migration `0001_pack_baseline.sql` and PostgreSQL triggers, `tg_assignment` is mutable (not one of the 26 append-only tables), so `unassign` deletes the row.
   - `profile.note`: Allowed role: `qa_lead`. Upserts notes on tagger profile into `tagger_profile` (exempt under DEBT T2).
 
+### 13. QA Queue Doubt Tiers (`lib/qa/queue.ts` / `/api/qa?op=queue`)
+- **Pack Source:** MEZZALA Developer Pack `lib/qa/queue.ts` (names the six tiers in exact order: `unknown`, `duplicate`, `link`, `disagreement`, `ai`, `sample`).
+- **Tier Ordering:** `["unknown", "duplicate", "link", "disagreement", "ai", "sample"]`. Within each tier, items are ordered by `video_ms ASC, revision_id ASC`.
+- **Tier Definitions (ASSUMED predicates where the pack's `lib/qa/queue.ts` implementation body is not present in the repo):**
+  1. `unknown` (**ASSUMED**): Revisions where the tagger or reviewer recorded uncertainty — `qa_decision.decision = 'uncertain'`, `location_state IN ('obscured', 'off_camera')`, or any `"unknown"` value in `qualifiers` (e.g., `outcome: "unknown"`). Decided from pack §3.4 (`unknown` outcome) and `annotation_revision.location_state` enum.
+  2. `duplicate` (**ASSUMED**): Revisions on distinct `annotation_id`s for the same match sharing `(term_code, side)` within a `1500 ms` window (`qa_tolerance.time_ms` default). Decided from `qa_tolerance` defaults.
+  3. `link` (**ASSUMED**): Withdrawn revisions (`state = 'withdrawn'`) or non-active revisions carrying `links` references. Decided from `annotation_revision.links` and withdrawal state.
+  4. `disagreement` (**ASSUMED**): Revisions with `qa_decision.decision IN ('escalate', 'reject')` or referenced by an `'open'` row in `adjudication`. Decided from `qa_decision` and `adjudication` state machines.
+  5. `ai` (**Pack rule — empty in this build**): Reserved for AI-proposed events (`origin = 'model'`). Always `[]` in this build since no AI vendor/model proposals are active.
+  6. `sample` (**ASSUMED**): All remaining candidate revisions on the match routed for standard/sampling QA review.
+
+### 14. Phase 5 Media Ops & Declared Deviation (`/api/media`, Pack §4.4)
+- **Declared Deviation (Risks T4 & T5):** The pack's `chunk` op and HMAC stream URL are replaced by direct S3 multipart upload (`POST start`, `GET/POST parts` with presigned `UploadPart` URLs up to 1 hour, `POST finish`) and presigned `GET` (`GET play` up to `600 s`, no HMAC key).
+- **Roles (Pack §4.4):**
+  - `POST start`, `POST finish`, `POST link`, `POST local`, `GET/POST parts`: `admin`, `qa_lead`, `analyst`.
+  - `GET status`: `admin`, `coach`, `td`, `analyst`, `annotator`, `qa_lead` (refuses `board`, `player`).
+  - `GET play` (`checkPlay`): `admin`, `coach`, `td`, `analyst`, `annotator`, `qa_lead`, and `player` ONLY when `tenant_flag` `player_clips` is active AND the clip is an own clip (`rights_record.uploader_id = user.id` or player's `shirt` appears in the match's `own` lineup). `board` is always refused (`403`).
+- **CQ-008 Gate:** Until `CQ008_CLOSED=true`, `start` refuses any `rights_record` unless `status = 'active'` and `purpose = 'test'` and `source = 'mezzala_owned_test'`.
+- **Ready State & `pass.open` Precondition:** `media_asset.upload_state` stays within the baseline schema check constraint (`pending | uploading | completed | failed`). An asset is `ready` when `upload_state = 'completed'` AND `hash` (`matches_expected !== false`) AND `probe` jobs have `succeeded`. `link` (`external_link`) and `local` (`local_unregistered`) never satisfy `pass.open`.
+
+
+
 

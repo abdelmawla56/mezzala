@@ -13,6 +13,7 @@ import pool from "../db.ts";
 import { withTenant, type ClubId } from "../db/with-tenant.ts";
 import { ROLES, type Role } from "../tg/core.ts";
 import { derive } from "./time.ts";
+import { ingestJobResultsForMatch } from "../media/store.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TAXONOMY_JSON_PATH = path.resolve(__dirname, "../../data/taxonomy-fields.json");
@@ -139,7 +140,7 @@ export async function getMatchDetail(clubId: ClubId, matchId: number): Promise<S
       [matchId, clubId]
     );
     const directions = await c.query(`SELECT * FROM tg_direction WHERE match_id = $1 AND club_id = $2 ORDER BY period`, [matchId, clubId]);
-    const assets = await c.query(`SELECT * FROM media_asset WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
+    const assets = await ingestJobResultsForMatch(c, clubId, matchId, null);
     const passes = await c.query(`SELECT * FROM tagging_pass WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
     const rights = await c.query(`SELECT * FROM rights_record WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
     const templates = await c.query(`SELECT * FROM tag_template WHERE club_id = $1 ORDER BY id`, [clubId]);
@@ -170,7 +171,7 @@ export async function getMatchDetail(clubId: ClubId, matchId: number): Promise<S
         timeline: timeline.rows,
         directions: directions.rows,
         sync,
-        assets: assets.rows,
+        assets,
         passes: passes.rows,
         rights: rights.rows,
         templates: templates.rows,
@@ -1221,9 +1222,27 @@ export async function openPass(
       return { status: 400, error: "lineup_missing", error_ar: "تشكيلة الفريق الخاص مطلوبة قبل فتح الوسم" };
     }
 
-    // 6. Media present and not an external link (Pack §2.3)
+    // 6. Media present, READY (upload_state='completed', hash+probe succeeded), and not an external/local link (Pack §2.3, §4.4)
     const mediaCheck = await c.query(
-      "SELECT id, duration_ms FROM media_asset WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') LIMIT 1",
+      `SELECT ma.id, ma.duration_ms
+         FROM media_asset ma
+        WHERE ma.match_id = $1
+          AND ma.club_id = $2
+          AND ma.kind IN ('original', 'proxy')
+          AND ma.upload_state = 'completed'
+          AND ma.sha256 IS NOT NULL
+          AND ma.duration_ms IS NOT NULL
+          AND EXISTS (
+            SELECT 1 FROM media_job mj
+             WHERE mj.club_id = $2 AND mj.asset_ref = ma.id::text AND mj.kind = 'hash' AND mj.status = 'succeeded'
+               AND (mj.result->>'matches_expected' IS NULL OR mj.result->>'matches_expected' = 'true')
+          )
+          AND EXISTS (
+            SELECT 1 FROM media_job mj
+             WHERE mj.club_id = $2 AND mj.asset_ref = ma.id::text AND mj.kind = 'probe' AND mj.status = 'succeeded'
+          )
+        ORDER BY ma.id ASC
+        LIMIT 1`,
       [body.match_id, clubId]
     );
     if (mediaCheck.rows.length === 0) {

@@ -5,6 +5,7 @@
  * Enforces zero debris and table count invariance.
  */
 
+import "./load-test-env.mjs";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,7 @@ import pg from "pg";
 import { assertNoDebris, getTableCounts } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, "../.env.local");
+const envPath = path.resolve(__dirname, "../.env.test.local");
 
 function loadEnv(filePath) {
   if (!existsSync(filePath)) throw new Error(`Missing .env.local at ${filePath}`);
@@ -86,15 +87,25 @@ async function run() {
     }
     console.log("   [PASS] Authenticated GET without op -> 400 missing_op");
 
-    // 4. Authenticated with op -> 501 not_implemented (Phase 1 stub)
-    const opRes = await fetch(`${BASE_URL}/api/media?op=status&asset_id=1`, {
+    // 4. Authenticated with unknown op -> 400 unknown_op
+    const opRes = await fetch(`${BASE_URL}/api/media?op=nonexistent_op`, {
       headers: { Cookie: cookie },
     });
     const opData = await opRes.json();
-    if (opRes.status !== 501 || opData.error !== "not_implemented") {
-      throw new Error(`Expected 501 not_implemented, got ${opRes.status}`);
+    if (opRes.status !== 400 || opData.error !== "unknown_op") {
+      throw new Error(`Expected 400 unknown_op, got ${opRes.status}`);
     }
-    console.log("   [PASS] Authenticated GET with op -> 501 not_implemented (Phase 1 stub)");
+    console.log("   [PASS] Authenticated GET with unknown op -> 400 unknown_op");
+
+    // 5. Authenticated status on missing asset -> 404 not_found
+    const stRes = await fetch(`${BASE_URL}/api/media?op=status&asset_id=999999`, {
+      headers: { Cookie: cookie },
+    });
+    const stData = await stRes.json();
+    if (stRes.status !== 404 || stData.error !== "not_found") {
+      throw new Error(`Expected 404 not_found, got ${stRes.status}`);
+    }
+    console.log("   [PASS] Authenticated GET status for missing asset -> 404 not_found");
 
     console.log("ALL video-check.mjs CHECKS PASSED!");
   } finally {

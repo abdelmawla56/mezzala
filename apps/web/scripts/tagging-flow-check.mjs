@@ -27,6 +27,7 @@
  *    Records counts across all tables before and asserts identical counts afterwards.
  */
 
+import "./load-test-env.mjs";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,7 +35,7 @@ import pg from "pg";
 import { assertNoDebris } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, "../.env.local");
+const envPath = path.resolve(__dirname, "../.env.test.local");
 
 function loadEnv(filePath) {
   if (!existsSync(filePath)) throw new Error(`Missing .env.local at ${filePath}`);
@@ -210,11 +211,17 @@ async function run() {
       [matchId]
     );
     const mediaRes = await ownerClient.query(
-      `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-       VALUES ('GCLUB', $1, 'original', 'flow_test.mp4', $2, 5400000) RETURNING id`,
+      `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms, upload_state, sha256)
+       VALUES ('GCLUB', $1, 'original', 'flow_test.mp4', $2, 5400000, 'completed', 'flow_test_sha256') RETURNING id`,
       [matchId, rrRes.rows[0].id]
     );
     mediaId = mediaRes.rows[0].id;
+    await ownerClient.query(
+      `INSERT INTO media_job (club_id, kind, asset_ref, payload, status, result)
+       VALUES ('GCLUB', 'hash', $1, '{"key":"GCLUB/flow_test.mp4"}', 'succeeded', '{"sha256":"flow_test_sha256","matches_expected":true}'),
+              ('GCLUB', 'probe', $1, '{"key":"GCLUB/flow_test.mp4"}', 'succeeded', '{"duration_ms":5400000}')`,
+      [String(mediaId)]
+    );
     await ownerClient.query("SET session_replication_role = DEFAULT;");
 
     // 1.5 sync.save
@@ -431,10 +438,16 @@ async function run() {
       `INSERT INTO rights_record (club_id, match_id, source, purpose) VALUES ('GCLUB', $1, 'flow_test', 'analysis') RETURNING id`,
       [precMatchId]
     );
-    await ownerClient.query(
-      `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-       VALUES ('GCLUB', $1, 'original', 'prec_test.mp4', $2, 5400000)`,
+    const precMediaRes = await ownerClient.query(
+      `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms, upload_state, sha256)
+       VALUES ('GCLUB', $1, 'original', 'prec_test.mp4', $2, 5400000, 'completed', 'prec_test_sha256') RETURNING id`,
       [precMatchId, rrPrec.rows[0].id]
+    );
+    await ownerClient.query(
+      `INSERT INTO media_job (club_id, kind, asset_ref, payload, status, result)
+       VALUES ('GCLUB', 'hash', $1, '{"key":"GCLUB/prec_test.mp4"}', 'succeeded', '{"sha256":"prec_test_sha256","matches_expected":true}'),
+              ('GCLUB', 'probe', $1, '{"key":"GCLUB/prec_test.mp4"}', 'succeeded', '{"duration_ms":5400000}')`,
+      [String(precMediaRes.rows[0].id)]
     );
     await ownerClient.query("SET session_replication_role = DEFAULT;");
 
@@ -647,6 +660,13 @@ async function run() {
       await ownerClient.query(`
         DELETE FROM sync_set WHERE match_id IN (
           SELECT id FROM tg_match WHERE code LIKE 'FLOW_%'
+        )
+      `);
+      await ownerClient.query(`
+        DELETE FROM media_job WHERE asset_ref IN (
+          SELECT id::text FROM media_asset WHERE match_id IN (
+            SELECT id FROM tg_match WHERE code LIKE 'FLOW_%'
+          )
         )
       `);
       await ownerClient.query(`

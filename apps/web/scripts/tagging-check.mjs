@@ -6,6 +6,7 @@
  * empty-match 200, cross-tenant 404, and canonical taxonomy payload via real HTTP.
  */
 
+import "./load-test-env.mjs";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +14,7 @@ import pg from "pg";
 import { assertNoDebris } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, "../.env.local");
+const envPath = path.resolve(__dirname, "../.env.test.local");
 
 function loadEnv(filePath) {
   if (!existsSync(filePath)) throw new Error(`Missing .env.local at ${filePath}`);

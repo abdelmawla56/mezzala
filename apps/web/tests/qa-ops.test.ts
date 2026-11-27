@@ -310,7 +310,7 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
         const owner = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 1 });
         try {
           await owner.query("SET session_replication_role = replica;");
-          await owner.query("DELETE FROM annotation_revision WHERE id IN ($1, $2)", [bPrimaryAnnId, bBlindAnnId]);
+          await owner.query("DELETE FROM annotation_revision WHERE annotation_id IN ($1, $2)", [bPrimaryAnnId, bBlindAnnId]);
           await owner.query("DELETE FROM annotation WHERE id IN ($1, $2)", [bPrimaryAnnId, bBlindAnnId]);
           await owner.query("DELETE FROM tagging_pass WHERE match_id = $1", [blindMatchId]);
           await owner.query("DELETE FROM tg_match WHERE id = $1", [blindMatchId]);
@@ -341,11 +341,9 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
       const data = await res.json();
 
       expect(data.is_blind_filtered).toBe(true);
-      const allItems = [
-        ...data.tiers.tier_1_disagreement,
-        ...data.tiers.tier_2_sample,
-        ...data.tiers.tier_3_standard,
-      ];
+      expect(Object.keys(data.tiers)).toEqual(["unknown", "duplicate", "link", "disagreement", "ai", "sample"]);
+      expect(data.tiers.ai).toEqual([]);
+      const allItems = data.items;
       expect(allItems.length).toBeGreaterThan(0);
       for (const item of allItems) {
         expect(item.pass_id).toBe(bBlindPassId);
@@ -386,12 +384,10 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
       const data = await res.json();
 
       expect(data.is_blind_filtered).toBe(false);
-      const allItems = [
-        ...data.tiers.tier_1_disagreement,
-        ...data.tiers.tier_2_sample,
-        ...data.tiers.tier_3_standard,
-      ];
-      const passIds = new Set(allItems.map((i) => i.pass_id));
+      expect(Object.keys(data.tiers)).toEqual(["unknown", "duplicate", "link", "disagreement", "ai", "sample"]);
+      expect(data.tiers.ai).toEqual([]);
+      const allItems = data.items;
+      const passIds = new Set(allItems.map((i: any) => i.pass_id));
       expect(passIds.has(bPrimaryPassId)).toBe(true);
       expect(passIds.has(bBlindPassId)).toBe(true);
 
@@ -430,7 +426,9 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
       expect(qRes.status).toBe(200);
       const qData = await qRes.json();
       expect(qData.total_items).toBe(0);
-      expect(qData.tiers.tier_1_disagreement).toEqual([]);
+      expect(Object.keys(qData.tiers)).toEqual(["unknown", "duplicate", "link", "disagreement", "ai", "sample"]);
+      expect(qData.tiers.unknown).toEqual([]);
+      expect(qData.tiers.ai).toEqual([]);
 
       const sRes = await GET(
         new Request(`http://localhost:3600/api/qa?op=signoff&match_id=${gclubEmptyMatchId}`, {
@@ -637,7 +635,7 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
         headers: {
           Cookie: `mz_session=${roleTokens["qa_lead"]}`,
           "Content-Type": "application/json",
-          Origin: "http://localhost:3600",
+          Origin: process.env.WEB_ORIGIN || "http://localhost:3601",
         },
         body: JSON.stringify({ op: "run", match_id: gclubMatchId }),
       });
@@ -655,7 +653,7 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
         headers: {
           Cookie: `mz_session=${roleTokens["qa_lead"]}`,
           "Content-Type": "application/json",
-          Origin: "http://localhost:3600",
+          Origin: process.env.WEB_ORIGIN || "http://localhost:3601",
         },
         body: JSON.stringify({ op: "decide", item_id: ann1Id, decision: "accept" }),
       });
@@ -665,6 +663,113 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
       const data = await res.json();
       expect(data.error).toBe("not_implemented");
       expect(data.error_ar).toBeDefined();
+    });
+  });
+
+  // ── 7. Six Canonical Doubt Tiers (Pack lib/qa/queue.ts) ──────
+  describe("7. Six Doubt Tiers: unknown, duplicate, link, disagreement, ai (empty), sample", () => {
+    it("categorizes and orders items across all 6 tiers with ai always empty", async () => {
+      let tierMatchId = 0;
+      let pId = 0;
+      let p2Id = 0;
+      const annIds: number[] = [];
+
+      await withTenant(pool, "GCLUB", async (c) => {
+        const m = await c.query(
+          `INSERT INTO tg_match (club_id, code, match_date, competition)
+           VALUES ('GCLUB', 'QA_TIERS_TEST_MATCH', '2026-11-27', 'Tiers Cup')
+           RETURNING id`
+        );
+        tierMatchId = m.rows[0].id;
+
+        const p1 = await c.query(
+          `INSERT INTO tagging_pass (club_id, match_id, user_id, purpose, status)
+           VALUES ('GCLUB', $1, 7, 'primary', 'open') RETURNING id`,
+          [tierMatchId]
+        );
+        pId = p1.rows[0].id;
+
+        const p2 = await c.query(
+          `INSERT INTO tagging_pass (club_id, match_id, user_id, purpose, status)
+           VALUES ('GCLUB', $1, 4, 'trial', 'open') RETURNING id`,
+          [tierMatchId]
+        );
+        p2Id = p2.rows[0].id;
+
+        const insertAnn = async (passId: number, opSuffix: string, term: string, videoMs: number, state: string, qualifiers: any, locationState: string) => {
+          const a = await c.query(
+            `INSERT INTO annotation (club_id, match_id, pass_id, kind, origin, client_op_id, created_by)
+             VALUES ('GCLUB', $1, $2, 'event', 'human', $3, 7) RETURNING id`,
+            [tierMatchId, passId, `QA_TIER_${opSuffix}_${Date.now()}`]
+          );
+          const aId = a.rows[0].id;
+          annIds.push(aId);
+          const r = await c.query(
+            `INSERT INTO annotation_revision (club_id, annotation_id, rev, term_code, side, video_ms, state, qualifiers, location_state, created_by)
+             VALUES ('GCLUB', $1, 1, $2, 'own', $3, $4, $5, $6, 7) RETURNING id`,
+            [aId, term, videoMs, state, JSON.stringify(qualifiers), locationState]
+          );
+          return { aId, rId: r.rows[0].id };
+        };
+
+        // 1. unknown (qualifier outcome='unknown')
+        await insertAnn(pId, "UNK", "pass", 5000, "active", { outcome: "unknown" }, "entered");
+        // 2. duplicate (two passes with same term='shot' within 1500ms)
+        await insertAnn(pId, "DUP1", "shot", 20000, "active", { outcome: "saved" }, "entered");
+        await insertAnn(p2Id, "DUP2", "shot", 20500, "active", { outcome: "saved" }, "entered");
+        // 3. link (withdrawn revision)
+        await insertAnn(pId, "LINK", "clearance", 30000, "withdrawn", {}, "entered");
+        // 4. disagreement (open adjudication)
+        const dis = await insertAnn(pId, "DIS", "tackle", 40000, "active", { outcome: "won" }, "entered");
+        await c.query(
+          `INSERT INTO adjudication (club_id, match_id, annotation_ids, question, status)
+           VALUES ('GCLUB', $1, ARRAY[$2::int], 'Tackle dispute', 'open')`,
+          [tierMatchId, dis.aId]
+        );
+        // 5. sample (standard active revision)
+        await insertAnn(pId, "SAMP", "carry", 50000, "active", {}, "entered");
+      });
+
+      const res = await GET(
+        new Request(`http://localhost:3600/api/qa?op=queue&match_id=${tierMatchId}`, {
+          method: "GET",
+          headers: { Cookie: `mz_session=${roleTokens["qa_lead"]}` },
+        })
+      );
+      expect(res.status).toBe(200);
+      const data = await res.json();
+
+      expect(data.tier_order).toEqual(["unknown", "duplicate", "link", "disagreement", "ai", "sample"]);
+      expect(Object.keys(data.tiers)).toEqual(["unknown", "duplicate", "link", "disagreement", "ai", "sample"]);
+      expect(data.tiers.unknown.length).toBe(1);
+      expect(data.tiers.duplicate.length).toBe(2);
+      expect(data.tiers.link.length).toBe(1);
+      expect(data.tiers.disagreement.length).toBe(1);
+      expect(data.tiers.ai).toEqual([]);
+      expect(data.tiers.sample.length).toBe(1);
+      expect(data.items.map((i: any) => i.doubt_tier)).toEqual([
+        "unknown",
+        "duplicate",
+        "duplicate",
+        "link",
+        "disagreement",
+        "sample",
+      ]);
+
+      if (process.env.DATABASE_URL_OWNER) {
+        const owner = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 1 });
+        try {
+          await owner.query("SET session_replication_role = replica;");
+          await owner.query("DELETE FROM adjudication WHERE match_id = $1", [tierMatchId]);
+          await owner.query("DELETE FROM annotation_revision WHERE annotation_id = ANY($1::int[])", [annIds]);
+          await owner.query("DELETE FROM annotation WHERE id = ANY($1::int[])", [annIds]);
+          await owner.query("DELETE FROM tagging_pass WHERE match_id = $1", [tierMatchId]);
+          await owner.query("DELETE FROM tg_match WHERE id = $1", [tierMatchId]);
+          await owner.query("SET session_replication_role = DEFAULT;");
+        } finally {
+          await owner.end().catch(() => {});
+        }
+      }
     });
   });
 });

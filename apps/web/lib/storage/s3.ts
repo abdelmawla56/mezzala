@@ -19,9 +19,10 @@ import { fileURLToPath } from "node:url";
 // ─── env loader ──────────────────────────────────────────────────────────────
 function loadEnvIfNeeded() {
   if (process.env.S3_BUCKET) return; // already loaded (e.g. Next.js injected)
+  const envFile = process.env.MZ_ENV_FILE || ".env.local";
   const candidates = [
-    path.resolve(process.cwd(), ".env.local"),
-    path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.env.local"),
+    path.resolve(process.cwd(), envFile),
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), `../../${envFile}`),
   ];
   for (const p of candidates) {
     if (!existsSync(p)) continue;

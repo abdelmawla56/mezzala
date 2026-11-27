@@ -18,6 +18,7 @@
  * 8. Database row count invariance (exact pre-run and post-cleanup counts match).
  */
 
+import "./load-test-env.mjs";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,7 +26,7 @@ import pg from "pg";
 import { assertNoDebris, getTableCounts } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, "../.env.local");
+const envPath = path.resolve(__dirname, "../.env.test.local");
 
 function loadEnv(filePath) {
   if (!existsSync(filePath)) throw new Error(`Missing .env.local at ${filePath}`);
@@ -266,12 +267,15 @@ async function run() {
     if (blindQ.status !== 200 || !blindQ.data.is_blind_filtered) {
       throw new Error(`Blind pass holder queue check failed: ${JSON.stringify(blindQ)}`);
     }
-    // Check that blind queue ONLY has annotations from pass2
-    const allQueueItems = [
-      ...blindQ.data.tiers.tier_1_disagreement,
-      ...blindQ.data.tiers.tier_2_sample,
-      ...blindQ.data.tiers.tier_3_standard,
-    ];
+    // Check that blind queue ONLY has annotations from pass2 and exposes all 6 canonical tiers
+    const expectedTiers = ["unknown", "duplicate", "link", "disagreement", "ai", "sample"];
+    if (JSON.stringify(Object.keys(blindQ.data.tiers)) !== JSON.stringify(expectedTiers)) {
+      throw new Error(`Expected 6 doubt tiers in exact order ${expectedTiers.join(",")}, got ${Object.keys(blindQ.data.tiers).join(",")}`);
+    }
+    if (!Array.isArray(blindQ.data.tiers.ai) || blindQ.data.tiers.ai.length !== 0) {
+      throw new Error("Expected 'ai' tier to be an empty array");
+    }
+    const allQueueItems = blindQ.data.items;
     for (const item of allQueueItems) {
       if (item.pass_id !== pass2Id) {
         throw new Error(`Blind pass holder saw item from pass ${item.pass_id}, expected only ${pass2Id}`);

@@ -16,7 +16,8 @@ import pg from "pg";
 import bcrypt from "bcryptjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, "../.env.local");
+const envFile = process.env.MZ_ENV_FILE || ".env.local";
+const envPath = path.resolve(__dirname, `../${envFile}`);
 
 function loadEnv(filePath) {
   if (!existsSync(filePath)) throw new Error(`Missing .env.local at ${filePath}`);

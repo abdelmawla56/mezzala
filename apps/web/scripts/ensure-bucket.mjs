@@ -26,8 +26,9 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Load .env.local if present
-const envPath = path.resolve(__dirname, "../.env.local");
+// Load .env.local (or MZ_ENV_FILE) if present
+const envFile = process.env.MZ_ENV_FILE || ".env.local";
+const envPath = path.resolve(__dirname, `../${envFile}`);
 if (existsSync(envPath)) {
   for (const line of readFileSync(envPath, "utf8").split("\n")) {
     const t = line.trim();

@@ -8,6 +8,22 @@ import { GET, POST } from "../app/api/tagging/route.ts";
 import { rederivePeriodMs } from "../lib/tagging/store.ts";
 import { ROLES, type Role } from "../lib/tg/core.ts";
 
+async function insertReadyAsset(c: any, matchId: number, filename: string, rightsId: number) {
+  const r = await c.query(
+    `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms, upload_state, sha256)
+     VALUES ('GCLUB', $1, 'original', $2, $3, 5400000, 'completed', 'fixture_sha256') RETURNING id`,
+    [matchId, filename, rightsId]
+  );
+  const id = r.rows[0].id;
+  await c.query(
+    `INSERT INTO media_job (club_id, kind, asset_ref, payload, status, result)
+     VALUES ('GCLUB', 'hash', $1, '{"key":"GCLUB/fix.mp4"}', 'succeeded', '{"sha256":"fixture_sha256","matches_expected":true}'),
+            ('GCLUB', 'probe', $1, '{"key":"GCLUB/fix.mp4"}', 'succeeded', '{"duration_ms":5400000}')`,
+    [String(id)]
+  );
+  return id;
+}
+
 const OPS = [
   "matches",
   "match",
@@ -221,6 +237,7 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
         await owner.query("DELETE FROM tg_match_status");
         await owner.query("DELETE FROM match_signoff");
         await owner.query("DELETE FROM rights_record");
+        await owner.query("DELETE FROM media_job");
         await owner.query("DELETE FROM media_asset");
         await owner.query("DELETE FROM media_exclusion");
         await owner.query("DELETE FROM tg_match");
@@ -1037,12 +1054,7 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
            VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
           [p3bMatchId]
         );
-        const media = await c.query(
-          `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-           VALUES ('GCLUB', $1, 'original', 'p3b_match.mp4', $2, 5400000) RETURNING id`,
-          [p3bMatchId, rights.rows[0].id]
-        );
-        p3bMediaId = media.rows[0].id;
+        p3bMediaId = await insertReadyAsset(c, p3bMatchId, 'p3b_match.mp4', rights.rows[0].id);
       });
 
       // 5. Save sync set with period 1 kickoff at video_ms: 60000 (period_ms: 0)
@@ -1311,11 +1323,7 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
              VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
             [matchData.id]
           );
-          await c.query(
-            `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-             VALUES ('GCLUB', $1, 'original', 'm.mp4', $2, 5400000)`,
-            [matchData.id, rights.rows[0].id]
-          );
+          await insertReadyAsset(c, matchData.id, 'm.mp4', rights.rows[0].id);
         });
 
         const res = await POST(new Request("http://localhost:3600/api/tagging?op=pass.open", {
@@ -1740,11 +1748,7 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
              VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
             [subMatchId]
           );
-          await c.query(
-            `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-             VALUES ('GCLUB', $1, 'original', 'cov_match.mp4', $2, 5400000)`,
-            [subMatchId, rights.rows[0].id]
-          );
+          await insertReadyAsset(c, subMatchId, 'cov_match.mp4', rights.rows[0].id);
         });
         await POST(new Request("http://localhost:3600/api/tagging?op=sync.save", {
           method: "POST",
@@ -1878,11 +1882,7 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
              VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
             [matchData.id]
           );
-          await c.query(
-            `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-             VALUES ('GCLUB', $1, 'original', 'two_pass.mp4', $2, 5400000)`,
-            [matchData.id, rights.rows[0].id]
-          );
+          await insertReadyAsset(c, matchData.id, 'two_pass.mp4', rights.rows[0].id);
         });
         await POST(new Request("http://localhost:3600/api/tagging?op=sync.save", {
           method: "POST",
@@ -2015,11 +2015,7 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
              VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
             [e2eMatch.id]
           );
-          await c.query(
-            `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-             VALUES ('GCLUB', $1, 'original', 'e2e.mp4', $2, 5400000)`,
-            [e2eMatch.id, rights.rows[0].id]
-          );
+          await insertReadyAsset(c, e2eMatch.id, 'e2e.mp4', rights.rows[0].id);
         });
 
         // 5. Sync kickoff anchor
@@ -2183,11 +2179,7 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
              VALUES ('GCLUB', $1, 'match_feed', 'analysis') RETURNING id`,
             [matchData.id]
           );
-          await c.query(
-            `INSERT INTO media_asset (club_id, match_id, kind, filename, rights_record_id, duration_ms)
-             VALUES ('GCLUB', $1, 'original', 'concur.mp4', $2, 5400000)`,
-            [matchData.id, rights.rows[0].id]
-          );
+          await insertReadyAsset(c, matchData.id, 'concur.mp4', rights.rows[0].id);
         });
         await POST(new Request("http://localhost:3600/api/tagging?op=sync.save", {
           method: "POST",

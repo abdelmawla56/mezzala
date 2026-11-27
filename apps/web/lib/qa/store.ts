@@ -113,8 +113,14 @@ export async function getQaQueue(
     // 3. Query all candidate revisions for the queue
     let query = `
       SELECT a.id AS annotation_id, a.pass_id, a.kind, a.origin, a.created_by,
-             ar.id AS revision_id, ar.rev, ar.term_code, ar.video_ms, ar.period_ms, ar.state, ar.created_at,
-             qd.decision, qd.id AS decision_id
+             ar.id AS revision_id, ar.rev, ar.term_code, ar.side, ar.video_ms, ar.period_ms,
+             ar.state, ar.location_state, ar.qualifiers, ar.links, ar.created_at,
+             qd.decision, qd.id AS decision_id,
+             EXISTS (
+               SELECT 1 FROM adjudication adj
+                WHERE adj.match_id = a.match_id AND adj.club_id = $2
+                  AND adj.status = 'open' AND a.id = ANY(adj.annotation_ids)
+             ) AS has_open_adjudication
         FROM annotation a
         JOIN annotation_revision ar ON ar.annotation_id = a.id
         LEFT JOIN LATERAL (
@@ -136,15 +142,42 @@ export async function getQaQueue(
 
     const res = await c.query(query, params);
 
-    // 4. Categorize by doubt tiers:
-    // Tier 1 (disagreement): conflicting or questioned/escalated revisions
-    // Tier 2 (sample): revisions flagged for sampling
-    // Tier 3 (standard): general unreviewed or reviewed items
-    const tier1: any[] = [];
-    const tier2: any[] = [];
-    const tier3: any[] = [];
+    // 4. Categorize by the six canonical doubt tiers (Pack lib/qa/queue.ts), in exact order:
+    // unknown, duplicate, link, disagreement, ai (always empty — no AI in this build), sample
+    const tiers: {
+      unknown: any[];
+      duplicate: any[];
+      link: any[];
+      disagreement: any[];
+      ai: any[];
+      sample: any[];
+    } = {
+      unknown: [],
+      duplicate: [],
+      link: [],
+      disagreement: [],
+      ai: [],
+      sample: [],
+    };
 
-    for (const row of res.rows) {
+    const rows = res.rows;
+    // Precompute potential duplicates (same term_code + side within 1500ms across distinct annotations)
+    const duplicateAnnotationIds = new Set<number>();
+    for (let i = 0; i < rows.length; i++) {
+      for (let j = i + 1; j < rows.length; j++) {
+        if (
+          rows[i].annotation_id !== rows[j].annotation_id &&
+          rows[i].term_code === rows[j].term_code &&
+          rows[i].side === rows[j].side &&
+          Math.abs(Number(rows[i].video_ms) - Number(rows[j].video_ms)) <= 1500
+        ) {
+          duplicateAnnotationIds.add(rows[i].annotation_id);
+          duplicateAnnotationIds.add(rows[j].annotation_id);
+        }
+      }
+    }
+
+    for (const row of rows) {
       const isOwn = row.created_by === userId;
       const item: {
         annotation_id: number;
@@ -175,29 +208,57 @@ export async function getQaQueue(
         created_at: row.created_at,
       };
 
-      if (row.decision === "uncertain" || row.decision === "escalate" || row.state === "withdrawn") {
-        item.doubt_tier = "tier_1_disagreement";
-        tier1.push(item);
-      } else if (!row.decision && row.rev > 1) {
-        item.doubt_tier = "tier_2_sample";
-        tier2.push(item);
+      const qualifiersStr = JSON.stringify(row.qualifiers || {});
+      const hasUnknownVal =
+        row.decision === "uncertain" ||
+        row.location_state === "obscured" ||
+        row.location_state === "off_camera" ||
+        qualifiersStr.includes('"unknown"');
+      const hasLinkIssue =
+        row.state === "withdrawn" ||
+        (Array.isArray(row.links) && row.links.length > 0 && row.state !== "active");
+      const hasDisagreement =
+        row.decision === "escalate" ||
+        row.decision === "reject" ||
+        Boolean(row.has_open_adjudication);
+
+      if (hasUnknownVal) {
+        item.doubt_tier = "unknown";
+        tiers.unknown.push(item);
+      } else if (duplicateAnnotationIds.has(row.annotation_id)) {
+        item.doubt_tier = "duplicate";
+        tiers.duplicate.push(item);
+      } else if (hasLinkIssue) {
+        item.doubt_tier = "link";
+        tiers.link.push(item);
+      } else if (hasDisagreement) {
+        item.doubt_tier = "disagreement";
+        tiers.disagreement.push(item);
       } else {
-        item.doubt_tier = "tier_3_standard";
-        tier3.push(item);
+        // Note: 'ai' tier is preserved in the response object and always empty (no AI in this build).
+        item.doubt_tier = "sample";
+        tiers.sample.push(item);
       }
     }
+
+    const orderedItems = [
+      ...tiers.unknown,
+      ...tiers.duplicate,
+      ...tiers.link,
+      ...tiers.disagreement,
+      ...tiers.ai,
+      ...tiers.sample,
+    ];
 
     return {
       status: 200,
       data: {
         match_id: matchId,
         is_blind_filtered: isBlindHolder,
-        total_items: res.rows.length,
-        tiers: {
-          tier_1_disagreement: tier1,
-          tier_2_sample: tier2,
-          tier_3_standard: tier3,
-        },
+        total_items: orderedItems.length,
+        tier_order: ["unknown", "duplicate", "link", "disagreement", "ai", "sample"],
+        items: orderedItems,
+        tiers,
       },
     };
   });
