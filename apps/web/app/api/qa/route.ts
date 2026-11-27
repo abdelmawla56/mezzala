@@ -21,6 +21,13 @@ import {
   postQaCorrect,
   postQaRule,
   postQaToleranceSet,
+  postQaCountingAssign,
+  postQaAgreement,
+  postQaSign,
+  postQaReopen,
+  postQaFreeze,
+  postQaPolicyPropose,
+  postQaPolicySign,
 } from "../../../lib/qa/store.ts";
 
 /**
@@ -56,6 +63,13 @@ const POST_ROLES: Record<string, Role[]> = {
   correct: ["annotator", "qa_lead", "analyst"],
   rule: ["qa_lead"],
   tolerance_set: ["qa_lead"],
+  counting_assign: ["qa_lead"],
+  agreement: ["qa_lead"],
+  sign: ["qa_lead"],
+  reopen: ["qa_lead"],
+  freeze: ["qa_lead"],
+  policy_propose: ["qa_lead", "admin"],
+  policy_sign: ["qa_lead", "admin"],
   run: ["annotator", "qa_lead", "analyst", "admin"],
 };
 
@@ -193,6 +207,27 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
       break;
     case "tolerance_set":
       result = await postQaToleranceSet(club, user.id, user.role, body || {});
+      break;
+    case "counting_assign":
+      result = await postQaCountingAssign(club, user.id, user.role, body || {});
+      break;
+    case "agreement":
+      result = await postQaAgreement(club, user.id, user.role, body || {});
+      break;
+    case "sign":
+      result = await postQaSign(club, user.id, user.role, body || {});
+      break;
+    case "reopen":
+      result = await postQaReopen(club, user.id, user.role, body || {});
+      break;
+    case "freeze":
+      result = await postQaFreeze(club, user.id, user.role, body || {});
+      break;
+    case "policy_propose":
+      result = await postQaPolicyPropose(club, user.id, user.role, body || {});
+      break;
+    case "policy_sign":
+      result = await postQaPolicySign(club, user.id, user.role, body || {});
       break;
     default:
       return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });

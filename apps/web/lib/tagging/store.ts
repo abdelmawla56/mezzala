@@ -1656,6 +1656,13 @@ export async function reviseAnnotation(
     if (ann.pass_owner_id !== userId) {
       return { status: 403, error: "forbidden", error_ar: "المراجعة متاحة فقط لمالك الوسم" };
     }
+    const signCheck = await c.query(
+      "SELECT 1 FROM match_signoff WHERE match_id = $1 AND club_id = $2 AND action = 'sign' LIMIT 1",
+      [ann.match_id, clubId]
+    );
+    if (signCheck.rows.length > 0) {
+      return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
+    }
     if (ann.pass_status !== "open") {
       return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق" };
     }

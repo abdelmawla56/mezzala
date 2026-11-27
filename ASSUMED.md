@@ -138,8 +138,18 @@ Per Ground Rule 1:
   - `decide`, `correct`: `annotator`, `qa_lead`, `analyst`.
   - `rule`, `tolerance_set`: `qa_lead`.
   - `bulk` parameter: Refused with `400 bulk_ai_only` (bulk accept is AI-only).
-- **Simultaneous `decide` on One Revision (ASSUMED):** `qa_decision` is append-only and has no `UNIQUE(revision_id)` constraint in `0001_baseline.sql`. Concurrent `decide` calls serialize on `SELECT ... FROM annotation ... FOR UPDATE`: both append `qa_decision` rows (latest `id DESC` wins), while at most one `'open'` `adjudication` row is created for `(match_id, annotation_id)`.
-- **`correct` `term_code` Immutability:** `correct` refuses changing `term_code` (`400 term_code_immutable`), requires `reason`, runs `checkContent` (`422 invalid_content` with `problems` list), writes `annotation_revision` `rev + 1` (`supersedes = prev.id`), and records `qa_decision(correct, corrected_revision_id)`.
+- **Simultaneous `decide` on One Revision (ASSUMED):** `qa_decision` is append-only and has no `UNIQUE(revision_id)` constraint in `0001_baseline.sql`. Concurrent `decide` calls serialize on `SELECT ... FROM annotation ... FOR UPDATE`: both append `qa_decision` rows, and **the latest decision (`ORDER BY id DESC LIMIT 1`) wins**, while at most one `'open'` `adjudication` row is created for `(match_id, annotation_id)`.
+- **`correct` `term_code` Immutability (ASSUMED):** `correct` cannot change `term_code` (`400 term_code_immutable`), matching `revise`.
+- **`reason_code` Set & When `question` Is Required (ASSUMED):** `reason_code` accepts any non-empty slug/string up to 64 chars (no closed enum is defined in the pack SQL). `question` is **required** (`400 question_required`) whenever `decision` is `'uncertain'` or `'escalate'`.
+
+### 16. Phase 4b-2 QA Signoff, Agreement, Snapshot & Two-Signer Policy Ops
+- **Core Rule (`isQaPassed` — Pack §2.6):** *"QA-passed means one named human other than the author accepted (or wrote) this revision"*. Implemented as a single pure function `isQaPassed(revision, latestDecision, annotation)` over the latest active revisions of the COUNTING passes (`counting_assignment`, latest row per `(side, period, term_code)` cell wins):
+  - `annotation.origin === 'human'` and `revision.state === 'active'`
+  - Either `latestDecision?.decision === 'accept'` with `latestDecision.decided_by !== revision.created_by` (accepted by a named human other than the revision's author), OR `revision.supersedes !== null` (a QA correction revision written by a named human other than the original annotation's author — or `latestDecision` on `supersedes` is `'correct'` by `revision.created_by !== originalAuthor`).
+- **`sign` & Prior Snapshot (ASSUMED):** Following Pack `snapshot.ts:47`, the 6 blocking items are `passes_submitted`, `coverage_declared`, `counting_assigned`, `queue_empty`, `adjudications_closed`, `sampling_policy` (`minors_declared` is non-blocking). A prior `event_snapshot` (`freeze`) is **not** required to `sign`.
+- **After `reopen`:** Passes remain `submitted`; `annotate`, `revise`, and `pass.open` remain refused. The only route to change data after `reopen` is a QA correction (`POST /api/qa?op=correct`).
+- **Two-Signer `qa_sample_policy` (`policy_propose` / `policy_sign` — ASSUMED strict reading):** Pack says *"lowering the AI review rate needs a second, distinct signer"* and rates are never read. **Strict reading (ASSUMED):** **every** `qa_sample_policy` change requires two distinct signers (`qa_lead` / `admin`, `signer_a <> signer_b` enforced by API `400` and DB `CHECK`). Pending proposals are derived from `qa_pending_signature` (`kind = 'sample_policy'`) by excluding proposals already finalized in `qa_sample_policy` (identified by `proposal_id` / matching `(signer_a, rate, created_at)` without deleting rows, as `qa_pending_signature` is append-only).
+
 
 
 

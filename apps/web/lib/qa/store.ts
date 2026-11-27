@@ -24,6 +24,8 @@ import pool from "../db.ts";
 import { withTenant, type ClubId } from "../db/with-tenant.ts";
 import type { Role } from "../tg/core.ts";
 import { derive } from "../tagging/time.ts";
+import { isQaPassed, canonicalSnapshotDigest } from "./qa-passed.ts";
+import { matchPasses, MATCHER_VERSION, type AgreementEvent } from "./agreement.ts";
 
 let _taxonomyCache: any = null;
 function getTaxonomyFieldsData() {
@@ -412,11 +414,28 @@ export async function getQaPolicy(clubId: ClubId): Promise<QaResult> {
       [clubId]
     );
 
+    const pendingRes = await c.query(
+      `SELECT qps.*, u.name AS signer_name
+         FROM qa_pending_signature qps
+         JOIN users u ON u.id = qps.signer_id
+        WHERE qps.club_id = $1
+          AND qps.kind = 'sample_policy'
+          AND NOT EXISTS (
+            SELECT 1 FROM audit_log al
+             WHERE al.club_id = qps.club_id
+               AND al.action = 'QA_POLICY_SIGN'
+               AND (al.payload->>'pending_id')::int = qps.id
+          )
+        ORDER BY qps.id DESC`,
+      [clubId]
+    );
+
     return {
       status: 200,
       data: {
         active_policy: res.rows[0] || null,
         policies: res.rows,
+        pending_proposals: pendingRes.rows,
       },
     };
   });
@@ -507,6 +526,165 @@ export async function getQaAgreement(clubId: ClubId, matchId?: number): Promise<
  * - sampling_policy (blocking): an active qa_sample_policy row exists.
  * - minors_declared (non-blocking): minors status declared for both sides.
  */
+async function getLatestCountingPassIds(c: PoolClient, clubId: ClubId, matchId: number) {
+  const assignRes = await c.query(
+    `SELECT DISTINCT ON (side, period, term_code)
+            side, period, term_code, pass_id
+       FROM counting_assignment
+      WHERE match_id = $1 AND club_id = $2
+      ORDER BY side, period, term_code, id DESC`,
+    [matchId, clubId]
+  );
+  const assignedMap = new Map<string, number>();
+  for (const r of assignRes.rows) {
+    assignedMap.set(`${r.side}:${r.period}:${r.term_code}`, Number(r.pass_id));
+  }
+  const countingPassIds = Array.from(new Set(Array.from(assignedMap.values())));
+  return { assignedMap, countingPassIds };
+}
+
+async function computeSignoffState(c: PoolClient, clubId: ClubId, matchId: number) {
+  // 1. passes_submitted
+  const passRes = await c.query(
+    `SELECT COUNT(*)::int AS total,
+            COUNT(*) FILTER (WHERE status = 'submitted')::int AS submitted,
+            COUNT(*) FILTER (WHERE status = 'open')::int AS open_count
+       FROM tagging_pass
+      WHERE match_id = $1 AND club_id = $2`,
+    [matchId, clubId]
+  );
+  const totalPasses = passRes.rows[0].total;
+  const openPasses = passRes.rows[0].open_count;
+  const passesSubmitted = totalPasses > 0 && openPasses === 0;
+
+  // 2. coverage_declared
+  const uncovRes = await c.query(
+    `SELECT p.id
+       FROM tagging_pass p
+       LEFT JOIN tg_coverage cov ON cov.pass_id = p.id AND cov.club_id = $2
+      WHERE p.match_id = $1 AND p.club_id = $2 AND p.status = 'submitted' AND cov.id IS NULL`,
+    [matchId, clubId]
+  );
+  const submittedPasses = passRes.rows[0].submitted;
+  const coverageDeclared = submittedPasses > 0 && uncovRes.rows.length === 0;
+
+  // 3. counting_assigned (latest row per (side, period, term_code) cell wins)
+  const coveredCellsRes = await c.query(
+    `SELECT DISTINCT cov.side, cov.period, unnest(cov.term_codes) AS term_code
+       FROM tg_coverage cov
+       JOIN tagging_pass p ON p.id = cov.pass_id
+      WHERE p.match_id = $1 AND p.club_id = $2 AND p.status = 'submitted'`,
+    [matchId, clubId]
+  );
+  const coveredCells = coveredCellsRes.rows;
+
+  const { assignedMap, countingPassIds } = await getLatestCountingPassIds(c, clubId, matchId);
+  const countingAssigned =
+    coveredCells.length > 0 &&
+    coveredCells.every((cell) => assignedMap.has(`${cell.side}:${cell.period}:${cell.term_code}`));
+
+  // 4. queue_empty: every latest active revision in the COUNTING passes satisfies isQaPassed()
+  let queueEmpty = false;
+  if (countingPassIds.length > 0) {
+    const revRes = await c.query(
+      `SELECT a.id AS ann_id, a.origin, a.pass_id, a.created_by AS ann_created_by,
+              ar.id AS rev_id, ar.annotation_id, ar.rev, ar.state, ar.term_code, ar.side,
+              ar.video_ms, ar.period, ar.period_ms, ar.qualifiers, ar.participants,
+              ar.created_by AS rev_created_by, ar.supersedes,
+              ld.decision AS latest_decision, ld.decided_by AS latest_decided_by
+         FROM annotation a
+         JOIN LATERAL (
+           SELECT * FROM annotation_revision r
+            WHERE r.annotation_id = a.id AND r.club_id = $2
+            ORDER BY r.rev DESC LIMIT 1
+         ) ar ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT d.decision, d.decided_by
+             FROM qa_decision d
+            WHERE d.revision_id = ar.id AND d.club_id = $2
+            ORDER BY d.id DESC LIMIT 1
+         ) ld ON TRUE
+        WHERE a.pass_id = ANY($1::int[])
+          AND a.club_id = $2
+          AND ar.state = 'active'`,
+      [countingPassIds, clubId]
+    );
+    queueEmpty = revRes.rows.every((r) =>
+      isQaPassed(
+        {
+          id: Number(r.rev_id),
+          annotation_id: Number(r.annotation_id),
+          rev: Number(r.rev),
+          state: r.state,
+          term_code: r.term_code,
+          side: r.side,
+          video_ms: Number(r.video_ms),
+          period: r.period !== null ? Number(r.period) : null,
+          period_ms: r.period_ms !== null ? Number(r.period_ms) : null,
+          qualifiers: r.qualifiers || {},
+          participants: r.participants || {},
+          created_by: r.rev_created_by !== null ? Number(r.rev_created_by) : null,
+          supersedes: r.supersedes !== null ? Number(r.supersedes) : null,
+        },
+        r.latest_decision
+          ? {
+              decision: r.latest_decision,
+              decided_by: r.latest_decided_by !== null ? Number(r.latest_decided_by) : null,
+            }
+          : null,
+        {
+          id: Number(r.ann_id),
+          origin: r.origin,
+          pass_id: Number(r.pass_id),
+          created_by: r.ann_created_by !== null ? Number(r.ann_created_by) : null,
+        }
+      )
+    );
+  }
+
+  // 5. adjudications_closed
+  const openAdjRes = await c.query(
+    `SELECT 1 FROM adjudication
+      WHERE match_id = $1 AND club_id = $2 AND status = 'open'
+      LIMIT 1`,
+    [matchId, clubId]
+  );
+  const adjudicationsClosed = openAdjRes.rows.length === 0;
+
+  // 6. sampling_policy: active qa_sample_policy row exists
+  const policyRes = await c.query(
+    `SELECT 1 FROM qa_sample_policy WHERE club_id = $1 LIMIT 1`,
+    [clubId]
+  );
+  const samplingPolicyActive = policyRes.rows.length > 0;
+
+  // 7. minors_declared (non-blocking)
+  const minorsRes = await c.query(
+    `SELECT COUNT(DISTINCT side)::int AS count
+       FROM tg_minors
+      WHERE match_id = $1 AND club_id = $2`,
+    [matchId, clubId]
+  );
+  const minorsDeclared = minorsRes.rows[0].count >= 2;
+
+  const checklist = {
+    blocking: {
+      passes_submitted: passesSubmitted,
+      coverage_declared: coverageDeclared,
+      counting_assigned: countingAssigned,
+      queue_empty: queueEmpty,
+      adjudications_closed: adjudicationsClosed,
+      sampling_policy: samplingPolicyActive,
+    },
+    non_blocking: {
+      minors_declared: minorsDeclared,
+    },
+  };
+
+  const canSign = Object.values(checklist.blocking).every(Boolean);
+  return { checklist, canSign };
+}
+
 export async function getQaSignoff(clubId: ClubId, matchId: number): Promise<QaResult> {
   return withTenant(pool, clubId, async (c) => {
     if (!matchId) {
@@ -518,116 +696,7 @@ export async function getQaSignoff(clubId: ClubId, matchId: number): Promise<QaR
       return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
     }
 
-    // 1. passes_submitted
-    const passRes = await c.query(
-      `SELECT COUNT(*)::int AS total,
-              COUNT(*) FILTER (WHERE status = 'submitted')::int AS submitted,
-              COUNT(*) FILTER (WHERE status = 'open')::int AS open_count
-         FROM tagging_pass
-        WHERE match_id = $1 AND club_id = $2`,
-      [matchId, clubId]
-    );
-    const totalPasses = passRes.rows[0].total;
-    const openPasses = passRes.rows[0].open_count;
-    const passesSubmitted = totalPasses > 0 && openPasses === 0;
-
-    // 2. coverage_declared
-    const uncovRes = await c.query(
-      `SELECT p.id
-         FROM tagging_pass p
-         LEFT JOIN tg_coverage cov ON cov.pass_id = p.id AND cov.club_id = $2
-        WHERE p.match_id = $1 AND p.club_id = $2 AND p.status = 'submitted' AND cov.id IS NULL`,
-      [matchId, clubId]
-    );
-    const submittedPasses = passRes.rows[0].submitted;
-    const coverageDeclared = submittedPasses > 0 && uncovRes.rows.length === 0;
-
-    // 3. counting_assigned
-    // Get all distinct covered cells (side, period, term_code)
-    const coveredCellsRes = await c.query(
-      `SELECT DISTINCT cov.side, cov.period, unnest(cov.term_codes) AS term_code
-         FROM tg_coverage cov
-         JOIN tagging_pass p ON p.id = cov.pass_id
-        WHERE p.match_id = $1 AND p.club_id = $2 AND p.status = 'submitted'`,
-      [matchId, clubId]
-    );
-    const coveredCells = coveredCellsRes.rows;
-
-    let countingAssigned = false;
-    if (coveredCells.length > 0) {
-      // Check each covered cell exists in counting_assignment
-      const assignRes = await c.query(
-        `SELECT DISTINCT side, period, term_code, pass_id
-           FROM counting_assignment
-          WHERE match_id = $1 AND club_id = $2`,
-        [matchId, clubId]
-      );
-      const assignedSet = new Set(assignRes.rows.map((r) => `${r.side}:${r.period}:${r.term_code}`));
-      countingAssigned = coveredCells.every((cell) => assignedSet.has(`${cell.side}:${cell.period}:${cell.term_code}`));
-    }
-
-    // 4. queue_empty: a QA decision exists on every revision of the COUNTING passes (snapshot.ts:47)
-    let queueEmpty = false;
-    const countingPassesRes = await c.query(
-      `SELECT DISTINCT pass_id
-         FROM counting_assignment
-        WHERE match_id = $1 AND club_id = $2`,
-      [matchId, clubId]
-    );
-    const countingPassIds = countingPassesRes.rows.map((r) => r.pass_id);
-
-    if (countingPassIds.length > 0) {
-      const unreviewedCountingRes = await c.query(
-        `SELECT ar.id
-           FROM annotation a
-           JOIN annotation_revision ar ON ar.annotation_id = a.id
-           LEFT JOIN qa_decision qd ON qd.revision_id = ar.id AND qd.club_id = $2
-          WHERE a.pass_id = ANY($1::int[]) AND a.club_id = $2 AND qd.id IS NULL`,
-        [countingPassIds, clubId]
-      );
-      queueEmpty = unreviewedCountingRes.rows.length === 0;
-    }
-
-    // 5. adjudications_closed
-    const openAdjRes = await c.query(
-      `SELECT 1 FROM adjudication
-        WHERE match_id = $1 AND club_id = $2 AND status = 'open'
-        LIMIT 1`,
-      [matchId, clubId]
-    );
-    const adjudicationsClosed = openAdjRes.rows.length === 0;
-
-    // 6. sampling_policy: active qa_sample_policy row exists
-    const policyRes = await c.query(
-      `SELECT 1 FROM qa_sample_policy WHERE club_id = $1 LIMIT 1`,
-      [clubId]
-    );
-    const samplingPolicyActive = policyRes.rows.length > 0;
-
-    // 7. minors_declared (non-blocking)
-    const minorsRes = await c.query(
-      `SELECT COUNT(DISTINCT side)::int AS count
-         FROM tg_minors
-        WHERE match_id = $1 AND club_id = $2`,
-      [matchId, clubId]
-    );
-    const minorsDeclared = minorsRes.rows[0].count >= 2;
-
-    const checklist = {
-      blocking: {
-        passes_submitted: passesSubmitted,
-        coverage_declared: coverageDeclared,
-        counting_assigned: countingAssigned,
-        queue_empty: queueEmpty,
-        adjudications_closed: adjudicationsClosed,
-        sampling_policy: samplingPolicyActive,
-      },
-      non_blocking: {
-        minors_declared: minorsDeclared,
-      },
-    };
-
-    const canSign = Object.values(checklist.blocking).every(Boolean);
+    const { checklist, canSign } = await computeSignoffState(c, clubId, matchId);
 
     // History
     const historyRes = await c.query(
@@ -1018,6 +1087,23 @@ export async function postQaDecide(
       error_ar: "معرف النسخة وقرار المراجعة (accept/reject/uncertain/escalate) مطلوبان",
     };
   }
+  if ((body.decision === "uncertain" || body.decision === "escalate") && (!body.question || !String(body.question).trim())) {
+    return {
+      status: 400,
+      error: "question_required",
+      error_ar: "السؤال مطلوب عند اختيار غير متأكد أو تصعيد",
+    };
+  }
+  if (body.reason_code !== undefined && body.reason_code !== null) {
+    const rc = String(body.reason_code).trim();
+    if (!rc || rc.length > 64) {
+      return {
+        status: 400,
+        error: "invalid_reason_code",
+        error_ar: "رمز السبب غير صالح",
+      };
+    }
+  }
 
   return withTenant(pool, clubId, async (c) => {
     const check = await loadAndCheckReviewTarget(c, clubId, userId, Number(body.revision_id));
@@ -1328,5 +1414,579 @@ export async function postQaToleranceSet(
     });
 
     return { status: 200, data: { tolerance: ins.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "counting_assign", match_id, side, period, term_code, pass_id }
+ * Allowed role: qa_lead only (Pack Table 4.2). Append-only; latest row per cell wins.
+ */
+export async function postQaCountingAssign(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    match_id: number;
+    side: "own" | "opp";
+    period: number;
+    term_code: string;
+    pass_id: number;
+  }
+): Promise<QaResult> {
+  if (userRole !== "qa_lead") {
+    return { status: 403, error: "forbidden", error_ar: "تعيين الوسم المعتمد متاح لقائد الجودة فقط" };
+  }
+  const matchId = Number(body.match_id);
+  const period = Number(body.period);
+  const passId = Number(body.pass_id);
+  const side = body.side;
+  const termCode = body.term_code ? String(body.term_code).trim() : "";
+
+  if (!matchId || !["own", "opp"].includes(side) || !Number.isInteger(period) || period < 1 || !termCode || !passId) {
+    return { status: 400, error: "invalid_request", error_ar: "بيانات تعيين الوسم المعتمد غير مكتملة" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [matchId, clubId]);
+    if (mRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    const pRes = await c.query(`SELECT id, match_id, status FROM tagging_pass WHERE id = $1 AND club_id = $2`, [passId, clubId]);
+    if (pRes.rows.length === 0) {
+      return { status: 404, error: "pass_not_found", error_ar: "الوسم غير موجود" };
+    }
+    if (Number(pRes.rows[0].match_id) !== matchId) {
+      return { status: 400, error: "pass_wrong_match", error_ar: "الوسم لا ينتمي إلى هذه المباراة" };
+    }
+    if (pRes.rows[0].status !== "submitted") {
+      return { status: 400, error: "pass_not_submitted", error_ar: "يجب إرسال الوسم قبل اعتماده" };
+    }
+
+    const covRes = await c.query(
+      `SELECT 1 FROM tg_coverage
+        WHERE pass_id = $1 AND club_id = $2 AND side = $3 AND period = $4 AND $5 = ANY(term_codes)
+        LIMIT 1`,
+      [passId, clubId, side, period, termCode]
+    );
+    if (covRes.rows.length === 0) {
+      return { status: 400, error: "coverage_missing", error_ar: "الوسم لم يعلن تغطيته لهذه الخلية" };
+    }
+
+    const ins = await c.query(
+      `INSERT INTO counting_assignment (club_id, match_id, side, period, term_code, pass_id, assigned_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [clubId, matchId, side, period, termCode, passId, userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_COUNTING_ASSIGN", "counting_assignment", String(ins.rows[0].id), {
+      match_id: matchId,
+      side,
+      period,
+      term_code: termCode,
+      pass_id: passId,
+    });
+
+    return { status: 200, data: { assignment: ins.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "agreement", match_id, pass_a_id, pass_b_id }
+ * Allowed role: qa_lead only (Pack Table 4.2). Human-vs-human only (no AI in this build).
+ */
+export async function postQaAgreement(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    match_id: number;
+    pass_a_id: number;
+    pass_b_id: number;
+    model_run_id?: number;
+  }
+): Promise<QaResult> {
+  if (userRole !== "qa_lead") {
+    return { status: 403, error: "forbidden", error_ar: "حساب التوافق متاح لقائد الجودة فقط" };
+  }
+  if (body.model_run_id !== undefined && body.model_run_id !== null) {
+    return { status: 400, error: "human_vs_human_only", error_ar: "المقارنة متاحة بين وسمين بشريين فقط في هذه المرحلة" };
+  }
+  const matchId = Number(body.match_id);
+  const passAId = Number(body.pass_a_id);
+  const passBId = Number(body.pass_b_id);
+  if (!matchId || !passAId || !passBId || passAId === passBId) {
+    return { status: 400, error: "invalid_request", error_ar: "معرف المباراة ووسمان مختلفان مطلوبان" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [matchId, clubId]);
+    if (mRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    const pRes = await c.query(
+      `SELECT id, match_id, status FROM tagging_pass WHERE id = ANY($1::int[]) AND club_id = $2`,
+      [[passAId, passBId], clubId]
+    );
+    if (pRes.rows.length < 2) {
+      return { status: 404, error: "pass_not_found", error_ar: "أحد الوسمين غير موجود" };
+    }
+    if (pRes.rows.some((p) => Number(p.match_id) !== matchId)) {
+      return { status: 400, error: "pass_wrong_match", error_ar: "أحد الوسمين لا ينتمي إلى هذه المباراة" };
+    }
+
+    // Refuse if either pass contains non-human annotations
+    const nonHumanRes = await c.query(
+      `SELECT 1 FROM annotation WHERE pass_id = ANY($1::int[]) AND club_id = $2 AND origin <> 'human' LIMIT 1`,
+      [[passAId, passBId], clubId]
+    );
+    if (nonHumanRes.rows.length > 0) {
+      return { status: 400, error: "human_vs_human_only", error_ar: "المقارنة متاحة بين وسمين بشريين فقط" };
+    }
+
+    const tolRes = await c.query(
+      `SELECT time_ms, dist_m FROM qa_tolerance WHERE club_id = $1 ORDER BY id DESC LIMIT 1`,
+      [clubId]
+    );
+    const tolerance = tolRes.rows[0]
+      ? { time_ms: Number(tolRes.rows[0].time_ms), dist_m: Number(tolRes.rows[0].dist_m) }
+      : { time_ms: 1500, dist_m: 3.0 };
+
+    const loadPassEvents = async (passId: number): Promise<AgreementEvent[]> => {
+      const evRes = await c.query(
+        `SELECT a.id AS annotation_id, ar.id AS revision_id,
+                COALESCE(tt.kind, 'event') AS kind,
+                ar.term_code, ar.side, ar.video_ms, ar.x, ar.y,
+                ar.qualifiers->>'outcome' AS outcome
+           FROM annotation a
+           JOIN LATERAL (
+             SELECT * FROM annotation_revision r
+              WHERE r.annotation_id = a.id AND r.club_id = $2
+              ORDER BY r.rev DESC LIMIT 1
+           ) ar ON TRUE
+           LEFT JOIN taxonomy_term tt ON tt.code = ar.term_code
+          WHERE a.pass_id = $1 AND a.club_id = $2 AND ar.state = 'active'
+          ORDER BY ar.video_ms ASC, a.id ASC`,
+        [passId, clubId]
+      );
+      return evRes.rows.map((r) => ({
+        annotation_id: Number(r.annotation_id),
+        revision_id: Number(r.revision_id),
+        kind: r.kind,
+        term_code: r.term_code,
+        side: r.side,
+        video_ms: Number(r.video_ms),
+        x: r.x !== null ? Number(r.x) : null,
+        y: r.y !== null ? Number(r.y) : null,
+        outcome: r.outcome ?? null,
+      }));
+    };
+
+    const eventsA = await loadPassEvents(passAId);
+    const eventsB = await loadPassEvents(passBId);
+    const results = matchPasses(eventsA, eventsB, tolerance);
+
+    const ins = await c.query(
+      `INSERT INTO agreement_run
+         (club_id, match_id, pass_a_id, pass_b_id, model_run_id, matcher_version, tolerances, results, run_by)
+       VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, $8)
+       RETURNING *`,
+      [clubId, matchId, passAId, passBId, MATCHER_VERSION, JSON.stringify(tolerance), JSON.stringify(results), userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_AGREEMENT", "agreement_run", String(ins.rows[0].id), {
+      match_id: matchId,
+      pass_a_id: passAId,
+      pass_b_id: passBId,
+      matcher_version: MATCHER_VERSION,
+      kappa: results.outcome_agreement.kappa,
+    });
+
+    return { status: 200, data: { agreement_run: ins.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "sign", match_id, scope?, reason? }
+ * Allowed role: qa_lead only (Pack Table 4.2).
+ */
+export async function postQaSign(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: { match_id: number; scope?: string; reason?: string }
+): Promise<QaResult> {
+  if (userRole !== "qa_lead") {
+    return { status: 403, error: "forbidden", error_ar: "التوقيع النهائي متاح لقائد الجودة فقط" };
+  }
+  const matchId = Number(body.match_id);
+  if (!matchId) {
+    return { status: 400, error: "match_id_required", error_ar: "معرف المباراة مطلوب" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2 FOR UPDATE`, [matchId, clubId]);
+    if (mRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    const latestSignRes = await c.query(
+      `SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+      [matchId, clubId]
+    );
+    if (latestSignRes.rows[0]?.action === "sign") {
+      return { status: 409, error: "already_signed", error_ar: "المباراة موقعة بالفعل" };
+    }
+
+    const { checklist, canSign } = await computeSignoffState(c, clubId, matchId);
+    if (!canSign) {
+      const failing = Object.entries(checklist.blocking)
+        .filter(([, ok]) => !ok)
+        .map(([code]) => ({ code, message: `${code} is not satisfied`, message_ar: `شرط ${code} غير مستوفى` }));
+      return {
+        status: 409,
+        error: "signoff_blocked",
+        error_ar: "تعذر التوقيع لعدم استيفاء شروط الاعتماد",
+        problems: failing,
+      };
+    }
+
+    const scope = body.scope ? String(body.scope) : "all";
+    const reason = body.reason ? String(body.reason).trim() : null;
+
+    const signIns = await c.query(
+      `INSERT INTO match_signoff (club_id, match_id, action, scope, reason, signed_by)
+       VALUES ($1, $2, 'sign', $3, $4, $5)
+       RETURNING *`,
+      [clubId, matchId, scope, reason, userId]
+    );
+
+    await c.query(
+      `INSERT INTO tg_match_status (club_id, match_id, status, changed_by)
+       VALUES ($1, $2, 'signed', $3)`,
+      [clubId, matchId, userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_SIGN", "match_signoff", String(signIns.rows[0].id), {
+      match_id: matchId,
+      scope,
+    });
+
+    return { status: 200, data: { signoff: signIns.rows[0], checklist } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "reopen", match_id, reason, scope? }
+ * Allowed role: qa_lead only (Pack Table 4.2).
+ */
+export async function postQaReopen(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: { match_id: number; reason: string; scope?: string }
+): Promise<QaResult> {
+  if (userRole !== "qa_lead") {
+    return { status: 403, error: "forbidden", error_ar: "إعادة فتح المباراة متاحة لقائد الجودة فقط" };
+  }
+  const matchId = Number(body.match_id);
+  const reason = body.reason ? String(body.reason).trim() : "";
+  if (!matchId) {
+    return { status: 400, error: "match_id_required", error_ar: "معرف المباراة مطلوب" };
+  }
+  if (!reason) {
+    return { status: 400, error: "reason_required", error_ar: "سبب إعادة الفتح مطلوب" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2 FOR UPDATE`, [matchId, clubId]);
+    if (mRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    const latestSignRes = await c.query(
+      `SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+      [matchId, clubId]
+    );
+    if (latestSignRes.rows[0]?.action !== "sign") {
+      return { status: 409, error: "not_signed", error_ar: "المباراة ليست موقعة لإعادة فتحها" };
+    }
+
+    const scope = body.scope ? String(body.scope) : "all";
+    const reopenIns = await c.query(
+      `INSERT INTO match_signoff (club_id, match_id, action, scope, reason, signed_by)
+       VALUES ($1, $2, 'reopen', $3, $4, $5)
+       RETURNING *`,
+      [clubId, matchId, scope, reason, userId]
+    );
+
+    await c.query(
+      `INSERT INTO tg_match_status (club_id, match_id, status, changed_by)
+       VALUES ($1, $2, 'reopened', $3)`,
+      [clubId, matchId, userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_REOPEN", "match_signoff", String(reopenIns.rows[0].id), {
+      match_id: matchId,
+      reason,
+      scope,
+    });
+
+    return { status: 200, data: { signoff: reopenIns.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "freeze", match_id }
+ * Allowed role: qa_lead only (Pack Table 4.2). Reuses isQaPassed() over latest counting passes.
+ */
+export async function postQaFreeze(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: { match_id: number }
+): Promise<QaResult> {
+  if (userRole !== "qa_lead") {
+    return { status: 403, error: "forbidden", error_ar: "تجميد اللقطة متاح لقائد الجودة فقط" };
+  }
+  const matchId = Number(body.match_id);
+  if (!matchId) {
+    return { status: 400, error: "match_id_required", error_ar: "معرف المباراة مطلوب" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [matchId, clubId]);
+    if (mRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    const { countingPassIds } = await getLatestCountingPassIds(c, clubId, matchId);
+    const passedRevisions: Array<{
+      revision_id: number;
+      annotation_id: number;
+      rev: number;
+      term_code: string;
+      side: string;
+      video_ms: number;
+      period: number | null;
+      period_ms: number | null;
+      qualifiers: Record<string, any>;
+      participants: Record<string, any>;
+    }> = [];
+
+    if (countingPassIds.length > 0) {
+      const revRes = await c.query(
+        `SELECT a.id AS ann_id, a.origin, a.pass_id, a.created_by AS ann_created_by,
+                ar.id AS rev_id, ar.annotation_id, ar.rev, ar.state, ar.term_code, ar.side,
+                ar.video_ms, ar.period, ar.period_ms, ar.qualifiers, ar.participants,
+                ar.created_by AS rev_created_by, ar.supersedes,
+                ld.decision AS latest_decision, ld.decided_by AS latest_decided_by
+           FROM annotation a
+           JOIN LATERAL (
+             SELECT * FROM annotation_revision r
+              WHERE r.annotation_id = a.id AND r.club_id = $2
+              ORDER BY r.rev DESC LIMIT 1
+           ) ar ON TRUE
+           LEFT JOIN LATERAL (
+             SELECT d.decision, d.decided_by
+               FROM qa_decision d
+              WHERE d.revision_id = ar.id AND d.club_id = $2
+              ORDER BY d.id DESC LIMIT 1
+           ) ld ON TRUE
+          WHERE a.pass_id = ANY($1::int[])
+            AND a.club_id = $2
+            AND ar.state = 'active'
+          ORDER BY ar.video_ms ASC, ar.id ASC`,
+        [countingPassIds, clubId]
+      );
+
+      for (const r of revRes.rows) {
+        const ok = isQaPassed(
+          {
+            id: Number(r.rev_id),
+            annotation_id: Number(r.annotation_id),
+            rev: Number(r.rev),
+            state: r.state,
+            term_code: r.term_code,
+            side: r.side,
+            video_ms: Number(r.video_ms),
+            period: r.period !== null ? Number(r.period) : null,
+            period_ms: r.period_ms !== null ? Number(r.period_ms) : null,
+            qualifiers: r.qualifiers || {},
+            participants: r.participants || {},
+            created_by: r.rev_created_by !== null ? Number(r.rev_created_by) : null,
+            supersedes: r.supersedes !== null ? Number(r.supersedes) : null,
+          },
+          r.latest_decision
+            ? {
+                decision: r.latest_decision,
+                decided_by: r.latest_decided_by !== null ? Number(r.latest_decided_by) : null,
+              }
+            : null,
+          {
+            id: Number(r.ann_id),
+            origin: r.origin,
+            pass_id: Number(r.pass_id),
+            created_by: r.ann_created_by !== null ? Number(r.ann_created_by) : null,
+          }
+        );
+
+        if (ok) {
+          passedRevisions.push({
+            revision_id: Number(r.rev_id),
+            annotation_id: Number(r.annotation_id),
+            rev: Number(r.rev),
+            term_code: r.term_code,
+            side: r.side,
+            video_ms: Number(r.video_ms),
+            period: r.period !== null ? Number(r.period) : null,
+            period_ms: r.period_ms !== null ? Number(r.period_ms) : null,
+            qualifiers: r.qualifiers || {},
+            participants: r.participants || {},
+          });
+        }
+      }
+    }
+
+    const rule = "qa_passed_v1";
+    const revisionIds = passedRevisions.map((r) => r.revision_id);
+    const contentSha256 = canonicalSnapshotDigest({
+      match_id: matchId,
+      rule,
+      revisions: passedRevisions,
+    });
+    const manifest = {
+      match_id: matchId,
+      rule,
+      revision_count: revisionIds.length,
+      counting_pass_ids: countingPassIds,
+      revisions: passedRevisions,
+    };
+
+    const snapIns = await c.query(
+      `INSERT INTO event_snapshot (club_id, match_id, rule, revision_ids, content_sha256, manifest, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       RETURNING *`,
+      [clubId, matchId, rule, revisionIds, contentSha256, JSON.stringify(manifest), userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_FREEZE", "event_snapshot", String(snapIns.rows[0].id), {
+      match_id: matchId,
+      content_sha256: contentSha256,
+      revision_count: revisionIds.length,
+    });
+
+    return { status: 200, data: { snapshot: snapIns.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "policy_propose", rate, kind? }
+ * Allowed roles: qa_lead, admin (Pack Table 4.2).
+ */
+export async function postQaPolicyPropose(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: { rate: number; kind?: string }
+): Promise<QaResult> {
+  if (!["qa_lead", "admin"].includes(userRole)) {
+    return { status: 403, error: "forbidden", error_ar: "اقتراح سياسة العينة متاح لقائد الجودة والمدير فقط" };
+  }
+  const rate = Number(body.rate);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+    return { status: 400, error: "invalid_rate", error_ar: "نسبة العينة يجب أن تكون بين 0 و 1" };
+  }
+  const policyKind = body.kind ? String(body.kind).trim() : "all";
+  if (!policyKind) {
+    return { status: 400, error: "invalid_kind", error_ar: "نوع السياسة غير صالح" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const ins = await c.query(
+      `INSERT INTO qa_pending_signature (club_id, kind, payload, signer_id)
+       VALUES ($1, 'sample_policy', $2, $3)
+       RETURNING *`,
+      [clubId, JSON.stringify({ rate, kind: policyKind }), userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_POLICY_PROPOSE", "qa_pending_signature", String(ins.rows[0].id), {
+      rate,
+      kind: policyKind,
+    });
+
+    return { status: 200, data: { pending: ins.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "policy_sign", pending_id }
+ * Allowed roles: qa_lead, admin (Pack Table 4.2). Requires signer_a <> signer_b.
+ */
+export async function postQaPolicySign(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: { pending_id: number }
+): Promise<QaResult> {
+  if (!["qa_lead", "admin"].includes(userRole)) {
+    return { status: 403, error: "forbidden", error_ar: "اعتماد سياسة العينة متاح لقائد الجودة والمدير فقط" };
+  }
+  const pendingId = Number(body.pending_id);
+  if (!pendingId) {
+    return { status: 400, error: "pending_id_required", error_ar: "معرف المقترح المعلق مطلوب" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    await c.query(`SELECT pg_advisory_xact_lock(hashtext('policy_sign:' || $1::text))`, [pendingId]);
+    const pRes = await c.query(
+      `SELECT * FROM qa_pending_signature
+        WHERE id = $1 AND club_id = $2 AND kind = 'sample_policy'`,
+      [pendingId, clubId]
+    );
+    if (pRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "المقترح غير موجود" };
+    }
+    const pending = pRes.rows[0];
+
+    const alreadyRes = await c.query(
+      `SELECT 1 FROM audit_log
+        WHERE club_id = $1 AND action = 'QA_POLICY_SIGN' AND (payload->>'pending_id')::int = $2
+        LIMIT 1`,
+      [clubId, pendingId]
+    );
+    if (alreadyRes.rows.length > 0) {
+      return { status: 409, error: "already_signed", error_ar: "تم اعتماد هذا المقترح بالفعل" };
+    }
+
+    if (Number(pending.signer_id) === userId) {
+      return {
+        status: 400,
+        error: "same_signer",
+        error_ar: "اعتماد سياسة العينة يتطلب توقيع شخصين مختلفين",
+      };
+    }
+
+    const rate = Number(pending.payload?.rate);
+    const policyKind = String(pending.payload?.kind || "all");
+
+    const polIns = await c.query(
+      `INSERT INTO qa_sample_policy (club_id, rate, kind, signer_a, signer_b, signed_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       RETURNING *`,
+      [clubId, rate, policyKind, pending.signer_id, userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_POLICY_SIGN", "qa_sample_policy", String(polIns.rows[0].id), {
+      pending_id: pendingId,
+      rate,
+      kind: policyKind,
+      signer_a: pending.signer_id,
+      signer_b: userId,
+    });
+
+    return { status: 200, data: { policy: polIns.rows[0], pending_id: pendingId } };
   });
 }
