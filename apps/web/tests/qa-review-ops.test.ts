@@ -386,10 +386,10 @@ describe("Phase 4b-1: /api/qa POST decide, correct, rule, tolerance_set", () => 
       expect(stale.status).toBe(409);
       expect((await stale.json()).error).toBe("stale_revision");
 
-      // Two simultaneous decides on the latest revision (rev 2) serialize cleanly and both append
+      // Two simultaneous decides on the latest revision (rev 2, authored by qa_lead) by analyst serialize cleanly and both append
       const rev2Id = okData.revision.id;
       const [d1, d2] = await Promise.all([
-        postQa("qa_lead", "decide", { revision_id: rev2Id, decision: "accept" }),
+        postQa("analyst", "decide", { revision_id: rev2Id, decision: "accept" }),
         postQa("analyst", "decide", { revision_id: rev2Id, decision: "accept" }),
       ]);
       expect(d1.status).toBe(200);
