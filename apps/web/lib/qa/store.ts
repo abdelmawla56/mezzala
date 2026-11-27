@@ -16,15 +16,31 @@
  * - run: read of stored analysis_run row (Pack §4.2)
  */
 
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { PoolClient } from "pg";
 import pool from "../db.ts";
 import { withTenant, type ClubId } from "../db/with-tenant.ts";
 import type { Role } from "../tg/core.ts";
+import { derive } from "../tagging/time.ts";
+
+let _taxonomyCache: any = null;
+function getTaxonomyFieldsData() {
+  if (!_taxonomyCache) {
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const p = path.resolve(__dirname, "../../data/taxonomy-fields.json");
+    _taxonomyCache = JSON.parse(readFileSync(p, "utf8"));
+  }
+  return _taxonomyCache;
+}
 
 export interface QaResult<T = any> {
   status: number;
   data?: T;
   error?: string;
   error_ar?: string;
+  problems?: any[];
 }
 
 /**
@@ -706,5 +722,611 @@ export async function getQaRun(
     }
 
     return { status: 200, data: { run: res.rows[0] } };
+  });
+}
+
+async function writeQaAudit(
+  c: PoolClient,
+  userId: number,
+  clubId: ClubId,
+  action: string,
+  entity: string,
+  entityId: string,
+  payload: Record<string, unknown> = {}
+) {
+  await c.query(
+    `INSERT INTO audit_log (club_id, user_id, action, entity, entity_id, payload)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [clubId, userId, action, entity, entityId, JSON.stringify(payload)]
+  );
+}
+
+/**
+ * checkContent (Pack §2.3 / "Corrections"):
+ * Validates corrected annotation content against video duration, media_exclusion,
+ * lineup & pitch presence, and taxonomy-fields.json required fields / allowed values.
+ * Returns a list of problems; non-empty -> 422 invalid_content.
+ */
+export async function checkContent(
+  c: PoolClient,
+  clubId: ClubId,
+  matchId: number,
+  content: {
+    term_code: string;
+    side: "own" | "opp";
+    video_ms: number;
+    player_key?: string;
+    shirt?: number;
+    qualifiers?: Record<string, any>;
+    participants?: Record<string, any>;
+  }
+): Promise<Array<{ code: string; message: string; message_ar: string }>> {
+  const problems: Array<{ code: string; message: string; message_ar: string }> = [];
+
+  if (!["own", "opp"].includes(content.side)) {
+    problems.push({ code: "invalid_side", message: "side must be own or opp", message_ar: "الجانب يجب أن يكون own أو opp" });
+  }
+  if (!Number.isFinite(content.video_ms) || content.video_ms < 0) {
+    problems.push({ code: "invalid_video_ms", message: "video_ms must be >= 0", message_ar: "وقت الفيديو غير صالح" });
+    return problems;
+  }
+
+  // 1. Capture after video end
+  const mediaRes = await c.query(
+    `SELECT duration_ms FROM media_asset
+      WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') AND duration_ms IS NOT NULL
+      ORDER BY id ASC LIMIT 1`,
+    [matchId, clubId]
+  );
+  if (mediaRes.rows.length > 0 && content.video_ms > Number(mediaRes.rows[0].duration_ms)) {
+    problems.push({
+      code: "capture_after_video_end",
+      message: "Capture time exceeds video duration",
+      message_ar: "وقت الالتقاط بعد نهاية الفيديو",
+    });
+  }
+
+  // 2. Inside exclusion
+  const exclRes = await c.query(
+    `SELECT 1 FROM media_exclusion me
+       JOIN sync_set ss ON ss.id = me.sync_set_id
+      WHERE ss.match_id = $1 AND me.club_id = $2
+        AND $3 >= me.start_video_ms AND $3 <= me.end_video_ms
+      LIMIT 1`,
+    [matchId, clubId, content.video_ms]
+  );
+  if (exclRes.rows.length > 0) {
+    problems.push({
+      code: "inside_exclusion",
+      message: "Capture time falls inside a media exclusion",
+      message_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض",
+    });
+  }
+
+  // 3. Player in lineup & on pitch (if player_key / shirt / participants.actor specified)
+  const playerKey = content.player_key || (content.participants?.actor ? String(content.participants.actor) : undefined);
+  const shirt = content.shirt;
+  if (playerKey || shirt !== undefined) {
+    let lq = `SELECT * FROM tg_lineup WHERE match_id = $1 AND side = $2 AND club_id = $3`;
+    const lp: any[] = [matchId, content.side, clubId];
+    if (playerKey && shirt !== undefined) {
+      lq += ` AND (player_key = $4 OR shirt = $5)`;
+      lp.push(playerKey, shirt);
+    } else if (playerKey) {
+      lq += ` AND player_key = $4`;
+      lp.push(playerKey);
+    } else {
+      lq += ` AND shirt = $4`;
+      lp.push(shirt);
+    }
+    const lRes = await c.query(lq, lp);
+    if (lRes.rows.length === 0) {
+      problems.push({
+        code: "player_not_in_lineup",
+        message: "Player is not in the match lineup",
+        message_ar: "اللاعب غير مسجل في تشكيلة الفريق",
+      });
+    } else {
+      const pRow = lRes.rows[0];
+      let onPitch = pRow.starter === true;
+      const tlRes = await c.query(
+        `SELECT * FROM tg_timeline
+          WHERE match_id = $1 AND club_id = $2
+            AND withdrawn = false
+            AND id NOT IN (
+              SELECT COALESCE((data->>'withdrawn_id')::bigint, 0)
+                FROM tg_timeline
+               WHERE match_id = $1 AND club_id = $2 AND withdrawn = true
+            )
+            AND COALESCE((data->>'video_ms')::bigint, 0) <= $3
+          ORDER BY period ASC, period_ms ASC, id ASC`,
+        [matchId, clubId, content.video_ms]
+      );
+      for (const ev of tlRes.rows) {
+        const evData = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data || {};
+        if (ev.event_code === "substitution") {
+          const offK = String(evData.player_off || evData.off || "");
+          const onK = String(evData.player_on || evData.on || "");
+          if (offK === pRow.player_key || offK === String(pRow.shirt)) onPitch = false;
+          if (onK === pRow.player_key || onK === String(pRow.shirt)) onPitch = true;
+        } else if (ev.event_code === "red_card" || ev.event_code === "second_yellow") {
+          const carded = String(evData.player || evData.player_key || evData.shirt || "");
+          if (carded === pRow.player_key || carded === String(pRow.shirt)) onPitch = false;
+        }
+      }
+      if (!onPitch) {
+        problems.push({
+          code: "player_not_on_pitch",
+          message: "Player is not on the pitch at this timestamp",
+          message_ar: "اللاعب ليس في الملعب في هذه اللحظة",
+        });
+      }
+    }
+  }
+
+  // 4. Taxonomy required fields & allowed values
+  const taxData = getTaxonomyFieldsData();
+  const termSpec = taxData.terms?.[content.term_code];
+  if (!termSpec) {
+    problems.push({
+      code: "invalid_term_code",
+      message: `Unknown term_code '${content.term_code}'`,
+      message_ar: `المصطلح '${content.term_code}' غير معرف`,
+    });
+  } else {
+    const q = content.qualifiers || {};
+    const p = content.participants || {};
+    for (const reqField of termSpec.required || []) {
+      const val = q[reqField] !== undefined ? q[reqField] : p[reqField];
+      if (val === undefined || val === null || val === "") {
+        problems.push({
+          code: "missing_required_field",
+          message: `Missing required field '${reqField}' for '${content.term_code}'`,
+          message_ar: `الحقل المطلوب '${reqField}' مفقود للمصطلح '${content.term_code}'`,
+        });
+      }
+    }
+    const allowedMap = termSpec.allowed_values || {};
+    for (const [fieldName, allowedList] of Object.entries(allowedMap)) {
+      const val = q[fieldName];
+      if (val !== undefined && Array.isArray(allowedList) && !allowedList.includes(val)) {
+        problems.push({
+          code: "invalid_field_value",
+          message: `Invalid value '${val}' for field '${fieldName}'`,
+          message_ar: `قيمة غير صالحة '${val}' للحقل '${fieldName}'`,
+        });
+      }
+    }
+  }
+
+  return problems;
+}
+
+const DECIDE_VALUES = new Set(["accept", "reject", "uncertain", "escalate"]);
+
+/**
+ * Shared gate for decide & correct (Pack "Review rules (server-side)"):
+ * - Locks annotation FOR UPDATE
+ * - Cross-tenant -> 404
+ * - Human-origin only -> 400 human_only
+ * - Self-review (revision or annotation authored by caller) -> 403 self_review
+ * - Blind-pass holder on match -> 403 blind_reviewer_forbidden
+ * - Stale revision (revision_id != latest rev id) -> 409 stale_revision
+ */
+async function loadAndCheckReviewTarget(
+  c: PoolClient,
+  clubId: ClubId,
+  userId: number,
+  revisionId: number
+) {
+  const revRes = await c.query(
+    `SELECT ar.* FROM annotation_revision ar
+      WHERE ar.id = $1 AND ar.club_id = $2`,
+    [revisionId, clubId]
+  );
+  if (revRes.rows.length === 0) {
+    return { error: { status: 404, error: "not_found", error_ar: "المراجعة غير موجودة" } };
+  }
+  const rev = revRes.rows[0];
+
+  const annRes = await c.query(
+    `SELECT * FROM annotation WHERE id = $1 AND club_id = $2 FOR UPDATE`,
+    [rev.annotation_id, clubId]
+  );
+  if (annRes.rows.length === 0) {
+    return { error: { status: 404, error: "not_found", error_ar: "الوسم غير موجود" } };
+  }
+  const ann = annRes.rows[0];
+
+  if (ann.origin !== "human") {
+    return {
+      error: {
+        status: 400,
+        error: "human_only",
+        error_ar: "مراجعة الجودة متاحة للوسوم البشرية فقط",
+      },
+    };
+  }
+
+  if (rev.created_by === userId || ann.created_by === userId) {
+    return {
+      error: {
+        status: 403,
+        error: "self_review",
+        error_ar: "لا يمكن للمراجع مراجعة وسم أو نسخة قام بإنشائها",
+      },
+    };
+  }
+
+  const blindRes = await c.query(
+    `SELECT id FROM tagging_pass
+      WHERE match_id = $1 AND user_id = $2 AND club_id = $3 AND purpose = 'blind_second'
+      LIMIT 1`,
+    [ann.match_id, userId, clubId]
+  );
+  if (blindRes.rows.length > 0) {
+    return {
+      error: {
+        status: 403,
+        error: "blind_reviewer_forbidden",
+        error_ar: "لا يمكن لحامل الوسم الأعمى مراجعة هذه المباراة",
+      },
+    };
+  }
+
+  const latestRes = await c.query(
+    `SELECT id FROM annotation_revision
+      WHERE annotation_id = $1 AND club_id = $2
+      ORDER BY rev DESC LIMIT 1`,
+    [ann.id, clubId]
+  );
+  if (latestRes.rows[0]?.id !== rev.id) {
+    return {
+      error: {
+        status: 409,
+        error: "stale_revision",
+        error_ar: "هذه النسخة قديمة وتم تجاوزها بنسخة أحدث",
+      },
+    };
+  }
+
+  return { ann, rev };
+}
+
+/**
+ * POST /api/qa { op: "decide", ... } (Pack §4.2, Table 4.2)
+ * Allowed roles: annotator, qa_lead, analyst.
+ */
+export async function postQaDecide(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    revision_id: number;
+    decision: string;
+    reason_code?: string;
+    question?: string;
+  }
+): Promise<QaResult> {
+  if (!["annotator", "qa_lead", "analyst"].includes(userRole)) {
+    return { status: 403, error: "forbidden", error_ar: "غير مصرح لهذه الصلاحية" };
+  }
+  if (!body.revision_id || !body.decision || !DECIDE_VALUES.has(body.decision)) {
+    return {
+      status: 400,
+      error: "invalid_request",
+      error_ar: "معرف النسخة وقرار المراجعة (accept/reject/uncertain/escalate) مطلوبان",
+    };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const check = await loadAndCheckReviewTarget(c, clubId, userId, Number(body.revision_id));
+    if (check.error) return check.error;
+    const { ann, rev } = check;
+
+    const decRes = await c.query(
+      `INSERT INTO qa_decision
+         (club_id, annotation_id, revision_id, decision, reason_code, question, bulk, saw_model_output, decided_by)
+       VALUES ($1, $2, $3, $4, $5, $6, false, false, $7)
+       RETURNING *`,
+      [clubId, ann.id, rev.id, body.decision, body.reason_code || null, body.question || null, userId]
+    );
+
+    let adjudication = null;
+    if (body.decision === "uncertain" || body.decision === "escalate") {
+      const openAdj = await c.query(
+        `SELECT * FROM adjudication
+          WHERE match_id = $1 AND club_id = $2 AND status = 'open' AND $3 = ANY(annotation_ids)
+          ORDER BY id DESC LIMIT 1`,
+        [ann.match_id, clubId, ann.id]
+      );
+      if (openAdj.rows.length > 0) {
+        adjudication = openAdj.rows[0];
+      } else {
+        const adjIns = await c.query(
+          `INSERT INTO adjudication (club_id, match_id, annotation_ids, question, status)
+           VALUES ($1, $2, ARRAY[$3::int], $4, 'open')
+           RETURNING *`,
+          [clubId, ann.match_id, ann.id, body.question || body.reason_code || `QA ${body.decision}`]
+        );
+        adjudication = adjIns.rows[0];
+      }
+    }
+
+    await writeQaAudit(c, userId, clubId, "QA_DECIDE", "qa_decision", String(decRes.rows[0].id), {
+      annotation_id: ann.id,
+      revision_id: rev.id,
+      decision: body.decision,
+    });
+
+    return {
+      status: 200,
+      data: {
+        decision: decRes.rows[0],
+        adjudication,
+      },
+    };
+  });
+}
+
+/**
+ * POST /api/qa { op: "correct", ... } (Pack §4.2, Table 4.2, "Corrections")
+ * Allowed roles: annotator, qa_lead, analyst.
+ */
+export async function postQaCorrect(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    revision_id: number;
+    reason: string;
+    reason_code?: string;
+    term_code?: string;
+    side?: "own" | "opp";
+    video_ms?: number;
+    video_end_ms?: number;
+    player_key?: string;
+    shirt?: number;
+    qualifiers?: Record<string, any>;
+    participants?: Record<string, any>;
+    links?: any[];
+    context?: Record<string, any>;
+    location_state?: string;
+    x?: number;
+    y?: number;
+    end_x?: number;
+    end_y?: number;
+    note?: string;
+  }
+): Promise<QaResult> {
+  if (!["annotator", "qa_lead", "analyst"].includes(userRole)) {
+    return { status: 403, error: "forbidden", error_ar: "غير مصرح لهذه الصلاحية" };
+  }
+  if (!body.revision_id) {
+    return { status: 400, error: "invalid_request", error_ar: "معرف النسخة مطلوب" };
+  }
+  if (!body.reason || !String(body.reason).trim()) {
+    return { status: 400, error: "reason_required", error_ar: "سبب التصحيح مطلوب" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const check = await loadAndCheckReviewTarget(c, clubId, userId, Number(body.revision_id));
+    if (check.error) return check.error;
+    const { ann, rev } = check;
+
+    if (body.term_code !== undefined && body.term_code !== rev.term_code) {
+      return {
+        status: 400,
+        error: "term_code_immutable",
+        error_ar: "لا يمكن تغيير نوع المصطلح أثناء التصحيح",
+      };
+    }
+
+    const nextSide = (body.side ?? rev.side) as "own" | "opp";
+    const nextVideoMs = body.video_ms !== undefined ? Number(body.video_ms) : Number(rev.video_ms);
+    const nextVideoEndMs = body.video_end_ms !== undefined ? Number(body.video_end_ms) : (rev.video_end_ms !== null ? Number(rev.video_end_ms) : null);
+    const nextQualifiers = body.qualifiers !== undefined ? body.qualifiers : (rev.qualifiers || {});
+    const nextParticipants = body.participants !== undefined ? body.participants : (rev.participants || {});
+    const nextLinks = body.links !== undefined ? body.links : (rev.links || []);
+    const nextContext = body.context !== undefined ? body.context : (rev.context || {});
+    const nextLocationState = body.location_state ?? rev.location_state ?? "entered";
+    const nextX = body.x !== undefined ? body.x : rev.x;
+    const nextY = body.y !== undefined ? body.y : rev.y;
+    const nextEndX = body.end_x !== undefined ? body.end_x : rev.end_x;
+    const nextEndY = body.end_y !== undefined ? body.end_y : rev.end_y;
+    const nextNote = body.note !== undefined ? body.note : rev.note;
+
+    const problems = await checkContent(c, clubId, ann.match_id, {
+      term_code: rev.term_code,
+      side: nextSide,
+      video_ms: nextVideoMs,
+      player_key: body.player_key,
+      shirt: body.shirt,
+      qualifiers: nextQualifiers,
+      participants: nextParticipants,
+    });
+    if (problems.length > 0) {
+      return {
+        status: 422,
+        error: "invalid_content",
+        error_ar: "محتوى التصحيح غير صالح",
+        problems,
+      };
+    }
+
+    const anchorsRes = await c.query(
+      `SELECT sa.period, sa.kind, sa.video_ms, sa.period_ms
+         FROM sync_anchor sa
+         JOIN sync_set ss ON ss.id = sa.sync_set_id
+        WHERE ss.match_id = $1 AND ss.club_id = $2
+        ORDER BY sa.period, sa.video_ms ASC`,
+      [ann.match_id, clubId]
+    );
+    const derivedPeriodMs = derive(nextVideoMs, anchorsRes.rows);
+
+    const newRevRes = await c.query(
+      `INSERT INTO annotation_revision
+         (club_id, annotation_id, rev, state, taxonomy_version_id, tag_template_version_id,
+          media_asset_id, sync_set_id, video_ms, video_end_ms, period, period_ms,
+          x, y, end_x, end_y, location_state, term_code, side,
+          qualifiers, participants, links, context, note, reason, created_by, supersedes)
+       VALUES ($1, $2, $3, 'active', $4, $5, $6, $7, $8, $9, $10, $11,
+               $12, $13, $14, $15, $16, $17, $18,
+               $19, $20, $21, $22, $23, $24, $25, $26)
+       RETURNING *`,
+      [
+        clubId,
+        ann.id,
+        Number(rev.rev) + 1,
+        rev.taxonomy_version_id,
+        rev.tag_template_version_id,
+        rev.media_asset_id,
+        rev.sync_set_id,
+        nextVideoMs,
+        nextVideoEndMs,
+        rev.period,
+        derivedPeriodMs,
+        nextX,
+        nextY,
+        nextEndX,
+        nextEndY,
+        nextLocationState,
+        rev.term_code,
+        nextSide,
+        JSON.stringify(nextQualifiers),
+        JSON.stringify(nextParticipants),
+        JSON.stringify(nextLinks),
+        JSON.stringify(nextContext),
+        nextNote,
+        body.reason,
+        userId,
+        rev.id,
+      ]
+    );
+    const newRev = newRevRes.rows[0];
+
+    const decRes = await c.query(
+      `INSERT INTO qa_decision
+         (club_id, annotation_id, revision_id, decision, corrected_revision_id, reason_code, bulk, saw_model_output, decided_by)
+       VALUES ($1, $2, $3, 'correct', $4, $5, false, false, $6)
+       RETURNING *`,
+      [clubId, ann.id, rev.id, newRev.id, body.reason_code || null, userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_CORRECT", "annotation_revision", String(newRev.id), {
+      annotation_id: ann.id,
+      previous_revision_id: rev.id,
+      corrected_revision_id: newRev.id,
+      reason: body.reason,
+    });
+
+    return {
+      status: 200,
+      data: {
+        revision: {
+          ...newRev,
+          video_ms: Number(newRev.video_ms),
+          period_ms: newRev.period_ms !== null ? Number(newRev.period_ms) : null,
+        },
+        decision: decRes.rows[0],
+      },
+    };
+  });
+}
+
+/**
+ * POST /api/qa { op: "rule", adjudication_id, ruling, make_rule? }
+ * Allowed role: qa_lead only (Pack Table 4.2, "State machines": open -> resolved in place).
+ */
+export async function postQaRule(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    adjudication_id: number;
+    ruling: string;
+    make_rule?: boolean;
+  }
+): Promise<QaResult> {
+  if (userRole !== "qa_lead") {
+    return { status: 403, error: "forbidden", error_ar: "الفصل في النزاعات متاح لقائد الجودة فقط" };
+  }
+  if (!body.adjudication_id || !body.ruling || !String(body.ruling).trim()) {
+    return { status: 400, error: "invalid_request", error_ar: "معرف النزاع ونص القرار مطلوبان" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const adjRes = await c.query(
+      `SELECT * FROM adjudication WHERE id = $1 AND club_id = $2 FOR UPDATE`,
+      [Number(body.adjudication_id), clubId]
+    );
+    if (adjRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "النزاع غير موجود" };
+    }
+    if (adjRes.rows[0].status !== "open") {
+      return { status: 409, error: "already_resolved", error_ar: "تم الفصل في هذا النزاع بالفعل" };
+    }
+
+    const upd = await c.query(
+      `UPDATE adjudication
+          SET status = 'resolved',
+              ruling = $1,
+              make_rule = $2,
+              ruled_by = $3,
+              ruled_at = NOW()
+        WHERE id = $4 AND club_id = $5
+        RETURNING *`,
+      [String(body.ruling).trim(), Boolean(body.make_rule), userId, Number(body.adjudication_id), clubId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_RULE", "adjudication", String(upd.rows[0].id), {
+      ruling: upd.rows[0].ruling,
+      make_rule: upd.rows[0].make_rule,
+    });
+
+    return { status: 200, data: { adjudication: upd.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "tolerance_set", time_ms, dist_m }
+ * Allowed role: qa_lead only (Pack Table 4.2; append-only, latest wins).
+ */
+export async function postQaToleranceSet(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    time_ms: number;
+    dist_m: number;
+  }
+): Promise<QaResult> {
+  if (userRole !== "qa_lead") {
+    return { status: 403, error: "forbidden", error_ar: "تعديل حدود التسامح متاح لقائد الجودة فقط" };
+  }
+  const timeMs = Number(body.time_ms);
+  const distM = Number(body.dist_m);
+  if (!Number.isFinite(timeMs) || timeMs <= 0 || !Number.isInteger(timeMs) || !Number.isFinite(distM) || distM <= 0) {
+    return {
+      status: 400,
+      error: "invalid_bounds",
+      error_ar: "قيم التسامح غير صالحة (يجب أن يكون time_ms عدداً صحيحاً > 0 و dist_m > 0)",
+    };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const ins = await c.query(
+      `INSERT INTO qa_tolerance (club_id, time_ms, dist_m, created_by)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [clubId, timeMs, distM, userId]
+    );
+
+    await writeQaAudit(c, userId, clubId, "QA_TOLERANCE_SET", "qa_tolerance", String(ins.rows[0].id), {
+      time_ms: timeMs,
+      dist_m: distM,
+    });
+
+    return { status: 200, data: { tolerance: ins.rows[0] } };
   });
 }

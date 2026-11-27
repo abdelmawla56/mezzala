@@ -72,7 +72,7 @@ export async function ingestJobResults(
   userId: number | null = null
 ): Promise<{ asset: any; jobs: any[]; derivatives: any[]; ready: boolean } | null> {
   const assetRes = await c.query(
-    `SELECT * FROM media_asset WHERE id = $1 AND club_id = $2`,
+    `SELECT * FROM media_asset WHERE id = $1 AND club_id = $2 FOR UPDATE`,
     [assetId, clubId]
   );
   if (assetRes.rows.length === 0) return null;
@@ -286,7 +286,8 @@ export async function getMediaStatus(
 /**
  * checkPlay (Pack §4.4):
  * - Never board -> 403
- * - Player ONLY when tenant_flag 'player_clips' is active AND clip is an own clip -> else 403
+ * - Player ONLY when tenant_flag 'player_clips' is active AND `ann` is provided
+ *   AND the annotation's participants include that player (shirt or player_key in match's own lineup) -> else 403
  * - Staff roles (admin, coach, td, analyst, annotator, qa_lead) -> allowed
  */
 export async function checkPlay(
@@ -294,7 +295,8 @@ export async function checkPlay(
   clubId: ClubId,
   userId: number,
   userRole: Role,
-  asset: any
+  asset: any,
+  annId?: number
 ): Promise<{ allowed: boolean; reason?: string }> {
   if (userRole === "board") {
     return { allowed: false, reason: "board_forbidden" };
@@ -314,30 +316,49 @@ export async function checkPlay(
       return { allowed: false, reason: "player_clips_disabled" };
     }
 
-    // Check own clip: either uploader_id on rights_record matches userId, or player's shirt is in match's own lineup
-    let isOwnClip = false;
-    if (asset.rights_record_id) {
-      const rr = await c.query(
-        `SELECT uploader_id FROM rights_record WHERE id = $1 AND club_id = $2`,
-        [asset.rights_record_id, clubId]
-      );
-      if (rr.rows[0]?.uploader_id === userId) {
-        isOwnClip = true;
-      }
+    if (!annId || !Number.isInteger(annId) || annId <= 0) {
+      return { allowed: false, reason: "ann_required" };
     }
-    if (!isOwnClip) {
-      const userRes = await c.query(`SELECT shirt FROM users WHERE id = $1`, [userId]);
-      const shirt = userRes.rows[0]?.shirt;
-      if (shirt !== null && shirt !== undefined) {
-        const lu = await c.query(
-          `SELECT 1 FROM tg_lineup
-            WHERE club_id = $1 AND match_id = $2 AND side = 'own' AND shirt = $3
-            LIMIT 1`,
-          [clubId, asset.match_id, shirt]
-        );
-        if (lu.rows.length > 0) isOwnClip = true;
-      }
+
+    const userRes = await c.query(`SELECT shirt FROM users WHERE id = $1`, [userId]);
+    const shirt = userRes.rows[0]?.shirt;
+    if (shirt === null || shirt === undefined) {
+      return { allowed: false, reason: "not_own_clip" };
     }
+
+    const luRes = await c.query(
+      `SELECT player_key FROM tg_lineup
+        WHERE club_id = $1 AND match_id = $2 AND side = 'own' AND shirt = $3
+        ORDER BY version DESC LIMIT 1`,
+      [clubId, asset.match_id, shirt]
+    );
+    const playerKey = luRes.rows[0]?.player_key ?? null;
+
+    const annRes = await c.query(
+      `SELECT ar.participants
+         FROM annotation a
+         JOIN annotation_revision ar ON ar.annotation_id = a.id
+        WHERE a.id = $1 AND a.match_id = $2 AND a.club_id = $3
+        ORDER BY ar.rev DESC LIMIT 1`,
+      [annId, asset.match_id, clubId]
+    );
+    if (annRes.rows.length === 0) {
+      return { allowed: false, reason: "not_own_clip" };
+    }
+
+    const participants = annRes.rows[0].participants || {};
+    const values: string[] = [];
+    const collect = (v: unknown) => {
+      if (v === null || v === undefined) return;
+      if (Array.isArray(v)) v.forEach(collect);
+      else if (typeof v === "object") Object.values(v as Record<string, unknown>).forEach(collect);
+      else values.push(String(v));
+    };
+    collect(participants);
+
+    const isOwnClip =
+      values.includes(String(shirt)) ||
+      (playerKey !== null && values.includes(String(playerKey)));
 
     if (!isOwnClip) {
       return { allowed: false, reason: "not_own_clip" };
@@ -348,7 +369,7 @@ export async function checkPlay(
 }
 
 /**
- * GET /api/media?op=play&asset_id=...&expires_in=...
+ * GET /api/media?op=play&asset_id=...&expires_in=...(&ann=...)
  * Pack §4.4: checkPlay + presigned GET (max 600s, proxy preferred) + media-play audit.
  */
 export async function getMediaPlay(
@@ -356,7 +377,8 @@ export async function getMediaPlay(
   userId: number,
   userRole: Role,
   assetId: number,
-  expiresIn = MAX_PLAY_EXPIRES_S
+  expiresIn = MAX_PLAY_EXPIRES_S,
+  annId?: number
 ): Promise<MediaResult> {
   if (!assetId) {
     return { status: 400, error: "asset_id_required", error_ar: "معرف الوسائط مطلوب" };
@@ -376,7 +398,7 @@ export async function getMediaPlay(
     }
 
     const { asset, ready } = ingested;
-    const playCheck = await checkPlay(c, clubId, userId, userRole, asset);
+    const playCheck = await checkPlay(c, clubId, userId, userRole, asset, annId);
     if (!playCheck.allowed) {
       return {
         status: 403,

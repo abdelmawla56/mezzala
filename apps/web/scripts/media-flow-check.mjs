@@ -205,6 +205,20 @@ async function run() {
     }
     console.log("   [PASS] Play URL returned 206 Partial Content (proxy preferred)");
 
+    // 5b. Verify media-play audit row contains NO URL, signature, or token
+    const playAudit = await ownerClient.query(
+      `SELECT action, entity, entity_id, payload FROM audit_log
+        WHERE club_id = 'GCLUB' AND action = 'media-play' AND entity_id = $1
+        ORDER BY id DESC LIMIT 1`,
+      [String(asset_id)]
+    );
+    if (playAudit.rows.length === 0) throw new Error("Missing media-play audit_log row");
+    const auditPayloadStr = JSON.stringify(playAudit.rows[0].payload || {});
+    if (/https?:\/\/|X-Amz-|Signature=|AWSAccessKeyId|token/i.test(auditPayloadStr)) {
+      throw new Error(`media-play audit row leaked URL/signature/token: ${auditPayloadStr}`);
+    }
+    console.log(`   [PASS] media-play audit payload clean (no URL/signature/token): ${auditPayloadStr}`);
+
     // 6. Short test expiry -> 403 after expiry
     console.log("-> 5. Verifying presigned URL expiry -> 403...");
     const shortPlay = await getJson(`${BASE_URL}/api/media?op=play&asset_id=${asset_id}&expires_in=2`, qaCookie);

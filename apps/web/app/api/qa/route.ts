@@ -17,6 +17,10 @@ import {
   getQaSignoff,
   getQaSnapshot,
   getQaRun,
+  postQaDecide,
+  postQaCorrect,
+  postQaRule,
+  postQaToleranceSet,
 } from "../../../lib/qa/store.ts";
 
 /**
@@ -50,6 +54,8 @@ const GET_ROLES: Record<string, Role[]> = {
 const POST_ROLES: Record<string, Role[]> = {
   decide: ["annotator", "qa_lead", "analyst"],
   correct: ["annotator", "qa_lead", "analyst"],
+  rule: ["qa_lead"],
+  tolerance_set: ["qa_lead"],
   run: ["annotator", "qa_lead", "analyst", "admin"],
 };
 
@@ -160,7 +166,11 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     return apiError("forbidden", 403, "غير مصرح لهذه الصلاحية بتنفيذ هذه العملية");
   }
 
-  // Phase 4a: POST ops (run, decide, correct) return 501 until Phase 4b / engine integration
+  // Bulk accept is AI-only (Phase 4b-1 rejects any bulk parameter with 400)
+  if (body && body.bulk !== undefined && body.bulk !== false) {
+    return apiError("bulk_ai_only", 400, "الموافقة الجماعية متاحة لنتائج الذكاء الاصطناعي فقط");
+  }
+
   if (op === "run") {
     return apiError(
       "not_implemented",
@@ -170,14 +180,32 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     );
   }
 
-  if (op === "decide" || op === "correct") {
+  let result;
+  switch (op) {
+    case "decide":
+      result = await postQaDecide(club, user.id, user.role, body || {});
+      break;
+    case "correct":
+      result = await postQaCorrect(club, user.id, user.role, body || {});
+      break;
+    case "rule":
+      result = await postQaRule(club, user.id, user.role, body || {});
+      break;
+    case "tolerance_set":
+      result = await postQaToleranceSet(club, user.id, user.role, body || {});
+      break;
+    default:
+      return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });
+  }
+
+  if (result.status !== 200) {
     return apiError(
-      "not_implemented",
-      501,
-      `عمليات QA التعديلية (${op}) غير متاحة في المرحلة 4a وستفعل في المرحلة 4b`,
-      { op, club }
+      result.error || "error",
+      result.status,
+      result.error_ar,
+      result.problems ? { problems: result.problems } : undefined
     );
   }
 
-  return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });
+  return apiResponse(result.data);
 });

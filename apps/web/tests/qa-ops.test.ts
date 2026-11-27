@@ -627,10 +627,10 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
     });
   });
 
-  // ── 6. Phase 4a POST Stub Refusals ──────
-  describe("6. Phase 4a POST Operations Return 501", () => {
+  // ── 6. Phase 4a/4b-1 POST Stub Refusal for Engine-Dependent `run` ──────
+  describe("6. POST /api/qa op=run Returns 501", () => {
     it("POST /api/qa with op=run returns 501 not_implemented", async () => {
-      const req = new Request("http://localhost:3600/api/qa", {
+      const req = new Request("http://localhost:3601/api/qa", {
         method: "POST",
         headers: {
           Cookie: `mz_session=${roleTokens["qa_lead"]}`,
@@ -638,24 +638,6 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
           Origin: process.env.WEB_ORIGIN || "http://localhost:3601",
         },
         body: JSON.stringify({ op: "run", match_id: gclubMatchId }),
-      });
-
-      const res = await POST(req);
-      expect(res.status).toBe(501);
-      const data = await res.json();
-      expect(data.error).toBe("not_implemented");
-      expect(data.error_ar).toBeDefined();
-    });
-
-    it("POST /api/qa with op=decide returns 501 not_implemented", async () => {
-      const req = new Request("http://localhost:3600/api/qa", {
-        method: "POST",
-        headers: {
-          Cookie: `mz_session=${roleTokens["qa_lead"]}`,
-          "Content-Type": "application/json",
-          Origin: process.env.WEB_ORIGIN || "http://localhost:3601",
-        },
-        body: JSON.stringify({ op: "decide", item_id: ann1Id, decision: "accept" }),
       });
 
       const res = await POST(req);

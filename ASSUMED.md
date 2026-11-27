@@ -125,9 +125,22 @@ Per Ground Rule 1:
 - **Roles (Pack §4.4):**
   - `POST start`, `POST finish`, `POST link`, `POST local`, `GET/POST parts`: `admin`, `qa_lead`, `analyst`.
   - `GET status`: `admin`, `coach`, `td`, `analyst`, `annotator`, `qa_lead` (refuses `board`, `player`).
-  - `GET play` (`checkPlay`): `admin`, `coach`, `td`, `analyst`, `annotator`, `qa_lead`, and `player` ONLY when `tenant_flag` `player_clips` is active AND the clip is an own clip (`rights_record.uploader_id = user.id` or player's `shirt` appears in the match's `own` lineup). `board` is always refused (`403`).
+  - `GET play` (`checkPlay`): `admin`, `coach`, `td`, `analyst`, `annotator`, `qa_lead`, and `player`. Pack rule: *"player only with player_clips on and an own clip"*. `board` is always refused (`403`).
+- **"Own Clip" Definition (ASSUMED):**
+  - When `user.role === 'player'`, `GET play` requires `tenant_flag` `player_clips` to be active AND requires the `ann` query parameter (`annotation_id` on the same match). The latest revision's `participants` JSONB must include the player's `shirt` or their `player_key` from the match's `own` lineup (`tg_lineup`); otherwise `403`.
 - **CQ-008 Gate:** Until `CQ008_CLOSED=true`, `start` refuses any `rights_record` unless `status = 'active'` and `purpose = 'test'` and `source = 'mezzala_owned_test'`.
-- **Ready State & `pass.open` Precondition:** `media_asset.upload_state` stays within the baseline schema check constraint (`pending | uploading | completed | failed`). An asset is `ready` when `upload_state = 'completed'` AND `hash` (`matches_expected !== false`) AND `probe` jobs have `succeeded`. `link` (`external_link`) and `local` (`local_unregistered`) never satisfy `pass.open`.
+- **Readiness Definition (ASSUMED):** `media_asset.upload_state` stays within the baseline schema check constraint (`pending | uploading | completed | failed`). An asset is `ready` when `upload_state = 'completed'` AND `hash` (`matches_expected !== false`) AND `probe` jobs have `succeeded`. `link` (`external_link`) and `local` (`local_unregistered`) never satisfy `pass.open`.
+- **Size-Mismatch Behaviour (ASSUMED):** When `POST finish` calls `HEAD` on the uploaded S3 object and `ContentLength !== media_asset.bytes`, `media_asset.upload_state` is marked `'failed'`, an audit row (`MEDIA_SIZE_MISMATCH`) is written, and `400 size_mismatch` is returned. The uploaded object stays in MinIO/S3 storage; orphan cleanup is deferred to an out-of-band storage lifecycle/GC job rather than deleting inline during `finish`.
+
+### 15. Phase 4b-1 QA Review & Adjudication Ops (`/api/qa` POST `decide`, `correct`, `rule`, `tolerance_set`)
+- **Pack Source:** Developer Pack §4.2 (Table 4.2), "Review rules (server-side)", "State machines", "Corrections", "What QA-passed means".
+- **Roles (Table 4.2):**
+  - `decide`, `correct`: `annotator`, `qa_lead`, `analyst`.
+  - `rule`, `tolerance_set`: `qa_lead`.
+  - `bulk` parameter: Refused with `400 bulk_ai_only` (bulk accept is AI-only).
+- **Simultaneous `decide` on One Revision (ASSUMED):** `qa_decision` is append-only and has no `UNIQUE(revision_id)` constraint in `0001_baseline.sql`. Concurrent `decide` calls serialize on `SELECT ... FROM annotation ... FOR UPDATE`: both append `qa_decision` rows (latest `id DESC` wins), while at most one `'open'` `adjudication` row is created for `(match_id, annotation_id)`.
+- **`correct` `term_code` Immutability:** `correct` refuses changing `term_code` (`400 term_code_immutable`), requires `reason`, runs `checkContent` (`422 invalid_content` with `problems` list), writes `annotation_revision` `rev + 1` (`supersedes = prev.id`), and records `qa_decision(correct, corrected_revision_id)`.
+
 
 
 

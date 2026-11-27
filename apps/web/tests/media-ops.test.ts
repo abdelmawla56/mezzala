@@ -125,6 +125,9 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
       const owner = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 1 });
       try {
         await owner.query("SET session_replication_role = replica;");
+        await owner.query("DELETE FROM annotation_revision");
+        await owner.query("DELETE FROM annotation");
+        await owner.query("DELETE FROM tagging_pass");
         await owner.query("DELETE FROM media_derivative");
         await owner.query("DELETE FROM media_job");
         await owner.query("DELETE FROM media_asset");
@@ -318,6 +321,41 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
     expect(audits.rows.length).toBe(1);
   });
 
+  it("handles 5 concurrent status reads after hash mismatch race-safely (exactly 1 audit row)", async () => {
+    let raceAssetId = 0;
+    await withTenant(pool, "GCLUB", async (c) => {
+      const a = await c.query(
+        `INSERT INTO media_asset (club_id, match_id, kind, filename, storage_key, bytes, upload_state, rights_record_id)
+         VALUES ('GCLUB', $1, 'original', 'racesha.mp4', 'GCLUB/1/998/original.mp4', 100, 'completed', $2) RETURNING id`,
+        [gclubMatchId, validRightsId]
+      );
+      raceAssetId = a.rows[0].id;
+      await c.query(
+        `INSERT INTO media_job (club_id, kind, asset_ref, payload, status, result)
+         VALUES ('GCLUB', 'hash', $1, '{"key":"GCLUB/1/998/original.mp4","expected_sha256":"0000"}', 'succeeded',
+                 '{"sha256":"2222","bytes":100,"matches_expected":false}')`,
+        [String(raceAssetId)]
+      );
+    });
+
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => getMedia("qa_lead", "status", { asset_id: raceAssetId }))
+    );
+    for (const r of results) {
+      expect(r.status).toBe(200);
+      const body = await r.json();
+      expect(body.asset.upload_state).toBe("failed");
+    }
+
+    const audits = await withTenant(pool, "GCLUB", (c) =>
+      c.query(
+        `SELECT id FROM audit_log WHERE club_id = 'GCLUB' AND action = 'MEDIA_HASH_MISMATCH' AND entity_id = $1`,
+        [String(raceAssetId)]
+      )
+    );
+    expect(audits.rows.length).toBe(1);
+  });
+
   it("returns 404 when accessing another club's asset", async () => {
     for (const op of ["status", "play", "parts"]) {
       const r = await getMedia("qa_lead", op, { asset_id: test000AssetId });
@@ -358,22 +396,56 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
     const pOff = await getMedia("player", "play", { asset_id: readyAssetId });
     expect(pOff.status).toBe(403);
 
-    // Enable player_clips flag, still refused because player is not in lineup / not uploader
-    await withTenant(pool, "GCLUB", (c) =>
-      c.query(`INSERT INTO tenant_flag (club_id, flag, value) VALUES ('GCLUB', 'player_clips', 'true')`)
-    );
-    const pNotOwn = await getMedia("player", "play", { asset_id: readyAssetId });
-    expect(pNotOwn.status).toBe(403);
-
-    // Add player (shirt 10) to own lineup -> player play succeeds
-    await withTenant(pool, "GCLUB", (c) =>
-      c.query(
+    // Enable player_clips flag + add player (shirt 10, player_key P_10) to own lineup
+    let otherAnnId = 0;
+    let ownAnnId = 0;
+    await withTenant(pool, "GCLUB", async (c) => {
+      await c.query(`INSERT INTO tenant_flag (club_id, flag, value) VALUES ('GCLUB', 'player_clips', 'true')`);
+      await c.query(
         `INSERT INTO tg_lineup (club_id, match_id, side, version, shirt, label, player_key, starter)
          VALUES ('GCLUB', $1, 'own', 1, 10, 'Player 10', 'P_10', true)`,
         [gclubMatchId]
-      )
-    );
-    const pOwn = await getMedia("player", "play", { asset_id: readyAssetId, expires_in: 300 });
+      );
+      const p = await c.query(
+        `INSERT INTO tagging_pass (club_id, match_id, user_id, purpose, status)
+         VALUES ('GCLUB', $1, $2, 'primary', 'open') RETURNING id`,
+        [gclubMatchId, userIds["annotator"]]
+      );
+      const aOther = await c.query(
+        `INSERT INTO annotation (club_id, match_id, pass_id, kind, origin, client_op_id, created_by)
+         VALUES ('GCLUB', $1, $2, 'event', 'human', 'PLAY_OTHER_ANN', $3) RETURNING id`,
+        [gclubMatchId, p.rows[0].id, userIds["annotator"]]
+      );
+      otherAnnId = aOther.rows[0].id;
+      await c.query(
+        `INSERT INTO annotation_revision (club_id, annotation_id, rev, term_code, side, video_ms, state, participants, created_by)
+         VALUES ('GCLUB', $1, 1, 'pass', 'own', 2000, 'active', '{"intended_recipient":"P_9"}', $2)`,
+        [otherAnnId, userIds["annotator"]]
+      );
+
+      const aOwn = await c.query(
+        `INSERT INTO annotation (club_id, match_id, pass_id, kind, origin, client_op_id, created_by)
+         VALUES ('GCLUB', $1, $2, 'event', 'human', 'PLAY_OWN_ANN', $3) RETURNING id`,
+        [gclubMatchId, p.rows[0].id, userIds["annotator"]]
+      );
+      ownAnnId = aOwn.rows[0].id;
+      await c.query(
+        `INSERT INTO annotation_revision (club_id, annotation_id, rev, term_code, side, video_ms, state, participants, created_by)
+         VALUES ('GCLUB', $1, 1, 'pass', 'own', 4000, 'active', '{"intended_recipient":"P_10"}', $2)`,
+        [ownAnnId, userIds["annotator"]]
+      );
+    });
+
+    // Player with flag on WITHOUT ann -> 403
+    const pNoAnn = await getMedia("player", "play", { asset_id: readyAssetId });
+    expect(pNoAnn.status).toBe(403);
+
+    // Player with flag on WITH annotation he is NOT in -> 403
+    const pOtherAnn = await getMedia("player", "play", { asset_id: readyAssetId, ann: otherAnnId });
+    expect(pOtherAnn.status).toBe(403);
+
+    // Player with flag on WITH his own annotation -> 200 allowed
+    const pOwn = await getMedia("player", "play", { asset_id: readyAssetId, ann: ownAnnId, expires_in: 300 });
     expect(pOwn.status).toBe(200);
     const pData = await pOwn.json();
     expect(pData.url).toBeTruthy();

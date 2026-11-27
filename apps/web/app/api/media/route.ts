@@ -48,7 +48,9 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
       const assetId = Number(searchParams.get("asset_id") || searchParams.get("id"));
       const expParam = searchParams.get("expires_in");
       const expiresIn = expParam !== null ? Number(expParam) : MAX_PLAY_EXPIRES_S;
-      result = await getMediaPlay(club, user.id, user.role, assetId, expiresIn);
+      const annParam = searchParams.get("ann") || searchParams.get("ann_id");
+      const annId = annParam !== null ? Number(annParam) : undefined;
+      result = await getMediaPlay(club, user.id, user.role, assetId, expiresIn, annId);
       break;
     }
 
