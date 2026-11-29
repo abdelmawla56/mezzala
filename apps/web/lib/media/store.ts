@@ -505,7 +505,15 @@ export async function startMediaUpload(
     };
   }
 
-  if (!String(body.mime_type).toLowerCase().startsWith("video/")) {
+  const mimeStr = String(body.mime_type);
+  if (mimeStr.length > 128) {
+    return {
+      status: 400,
+      error: "invalid_mime_type",
+      error_ar: "نوع المحتوى طويل جداً (أكثر من 128 حرفاً)",
+    };
+  }
+  if (!mimeStr.toLowerCase().startsWith("video/")) {
     return {
       status: 400,
       error: "invalid_mime_type",
@@ -888,6 +896,13 @@ export async function linkMedia(
 ): Promise<MediaResult> {
   if (!body.match_id || !body.url) {
     return { status: 400, error: "invalid_request", error_ar: "معرف المباراة والرابط مطلوبان" };
+  }
+  if (typeof body.url !== "string" || body.url.length > 2048) {
+    return {
+      status: 400,
+      error: "invalid_url",
+      error_ar: "طول الرابط يتجاوز الحد الأقصى (2048 حرفاً)",
+    };
   }
   let parsed: URL;
   try {

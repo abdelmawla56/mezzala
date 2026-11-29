@@ -94,9 +94,13 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
 
     case "parts": {
       const assetId = Number(body?.asset_id);
-      const startPart = Number(body?.start_part || 1);
-      const endPart = Number(body?.end_part || startPart);
-      const expiresIn = body?.expires_in !== undefined ? Number(body.expires_in) : MAX_PART_EXPIRES_S;
+      // Validate start_part / end_part: if provided they must be safe integers; nulls and non-integers must not silently coerce to valid values.
+      const rawStart = body?.start_part;
+      const rawEnd = body?.end_part;
+      const startPart = rawStart === undefined ? 1 : Number(rawStart);
+      const endPart = rawEnd === undefined ? startPart : Number(rawEnd);
+      const rawExp = body?.expires_in;
+      const expiresIn = rawExp === undefined ? MAX_PART_EXPIRES_S : Number(rawExp);
       result = await getMediaParts(club, assetId, startPart, endPart, expiresIn);
       break;
     }
