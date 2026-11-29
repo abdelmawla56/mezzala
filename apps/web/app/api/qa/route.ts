@@ -42,7 +42,7 @@ import {
  * - run: annotator, qa_lead, analyst, admin
  *
  * POST:
- * - decide, correct: annotator, qa_lead, analyst (Phase 4b: returns 501 for now)
+ * - decide, correct: annotator, qa_lead, analyst
  * - run: qa_lead, analyst, admin, annotator (returns 501 until engine is specified)
  */
 const GET_ROLES: Record<string, Role[]> = {

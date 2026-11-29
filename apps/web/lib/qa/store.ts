@@ -187,6 +187,7 @@ export async function getQaQueue(
     const duplicateAnnotationIds = new Set<number>();
     for (let i = 0; i < rows.length; i++) {
       for (let j = i + 1; j < rows.length; j++) {
+        if (Number(rows[j].video_ms) - Number(rows[i].video_ms) > 1500) break;
         if (
           rows[i].annotation_id !== rows[j].annotation_id &&
           rows[i].term_code === rows[j].term_code &&
@@ -872,6 +873,7 @@ export async function checkContent(
     term_code: string;
     side: "own" | "opp";
     video_ms: number;
+    video_end_ms?: number | null;
     player_key?: string;
     shirt?: number;
     qualifiers?: Record<string, any>;
@@ -887,6 +889,11 @@ export async function checkContent(
     problems.push({ code: "invalid_video_ms", message: "video_ms must be >= 0", message_ar: "وقت الفيديو غير صالح" });
     return problems;
   }
+  if (content.video_end_ms !== undefined && content.video_end_ms !== null) {
+    if (!Number.isFinite(content.video_end_ms) || content.video_end_ms < content.video_ms) {
+      problems.push({ code: "invalid_video_end_ms", message: "video_end_ms must be >= video_ms", message_ar: "وقت نهاية المقطع غير صالح" });
+    }
+  }
 
   // 1. Capture after video end
   const mediaRes = await c.query(
@@ -895,12 +902,15 @@ export async function checkContent(
       ORDER BY id ASC LIMIT 1`,
     [matchId, clubId]
   );
-  if (mediaRes.rows.length > 0 && content.video_ms > Number(mediaRes.rows[0].duration_ms)) {
-    problems.push({
-      code: "capture_after_video_end",
-      message: "Capture time exceeds video duration",
-      message_ar: "وقت الالتقاط بعد نهاية الفيديو",
-    });
+  if (mediaRes.rows.length > 0) {
+    const dur = Number(mediaRes.rows[0].duration_ms);
+    if (content.video_ms > dur || (content.video_end_ms != null && content.video_end_ms > dur)) {
+      problems.push({
+        code: "capture_after_video_end",
+        message: "Capture time exceeds video duration",
+        message_ar: "وقت الالتقاط بعد نهاية الفيديو",
+      });
+    }
   }
 
   // 2. Inside exclusion
@@ -924,7 +934,9 @@ export async function checkContent(
   const playerKey = content.player_key || (content.participants?.actor ? String(content.participants.actor) : undefined);
   const shirt = content.shirt;
   if (playerKey || shirt !== undefined) {
-    let lq = `SELECT * FROM tg_lineup WHERE match_id = $1 AND side = $2 AND club_id = $3`;
+    let lq = `SELECT * FROM tg_lineup
+               WHERE match_id = $1 AND side = $2 AND club_id = $3
+                 AND version = (SELECT COALESCE(MAX(version), 0) FROM tg_lineup WHERE match_id = $1 AND side = $2 AND club_id = $3)`;
     const lp: any[] = [matchId, content.side, clubId];
     if (playerKey && shirt !== undefined) {
       lq += ` AND (player_key = $4 OR shirt = $5)`;
@@ -1010,9 +1022,14 @@ export async function checkContent(
       }
     }
     const allowedMap = termSpec.allowed_values || {};
-    for (const [fieldName, allowedList] of Object.entries(allowedMap)) {
-      const val = q[fieldName];
-      if (val !== undefined && Array.isArray(allowedList) && !allowedList.includes(val)) {
+    const valueSets = taxData.value_sets || {};
+    for (const [fieldName, val] of Object.entries(q)) {
+      if (val === undefined || val === null) continue;
+      const allowedList =
+        allowedMap[fieldName] ??
+        valueSets[`${content.term_code}.${fieldName}`] ??
+        valueSets[fieldName];
+      if (Array.isArray(allowedList) && !allowedList.includes(val)) {
         problems.push({
           code: "invalid_field_value",
           message: `Invalid value '${val}' for field '${fieldName}'`,
@@ -1286,6 +1303,7 @@ export async function postQaCorrect(
       term_code: rev.term_code,
       side: nextSide,
       video_ms: nextVideoMs,
+      video_end_ms: nextVideoEndMs,
       player_key: body.player_key,
       shirt: body.shirt,
       qualifiers: nextQualifiers,

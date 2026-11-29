@@ -70,13 +70,18 @@ export function matchPasses(
   const matchedPairs: Array<{ a_annotation_id: number; b_annotation_id: number; dt_ms: number; aOut: string; bOut: string }> = [];
   const missIds: number[] = [];
 
+  let bStart = 0;
   for (const a of aEvents) {
+    while (bStart < bEvents.length && bEvents[bStart].video_ms < a.video_ms - tolerance.time_ms) {
+      bStart++;
+    }
     let bestIdx = -1;
     let bestDt = Infinity;
 
-    for (let i = 0; i < bEvents.length; i++) {
-      if (usedB.has(i)) continue;
+    for (let i = bStart; i < bEvents.length; i++) {
       const b = bEvents[i];
+      if (b.video_ms > a.video_ms + tolerance.time_ms) break;
+      if (usedB.has(i)) continue;
       if (a.term_code !== b.term_code || a.side !== b.side) continue;
 
       const dt = Math.abs(a.video_ms - b.video_ms);
@@ -123,14 +128,14 @@ export function matchPasses(
   let kappa = 0;
 
   if (n > 0) {
-    const countsA: Record<string, number> = {};
-    const countsB: Record<string, number> = {};
+    const countsA = new Map<string, number>();
+    const countsB = new Map<string, number>();
     const categories = new Set<string>();
 
     for (const p of matchedPairs) {
       if (p.aOut === p.bOut) exactMatches++;
-      countsA[p.aOut] = (countsA[p.aOut] ?? 0) + 1;
-      countsB[p.bOut] = (countsB[p.bOut] ?? 0) + 1;
+      countsA.set(p.aOut, (countsA.get(p.aOut) ?? 0) + 1);
+      countsB.set(p.bOut, (countsB.get(p.bOut) ?? 0) + 1);
       categories.add(p.aOut);
       categories.add(p.bOut);
     }
@@ -138,7 +143,7 @@ export function matchPasses(
     po = exactMatches / n;
     let pe = 0;
     for (const cat of categories) {
-      pe += ((countsA[cat] ?? 0) / n) * ((countsB[cat] ?? 0) / n);
+      pe += ((countsA.get(cat) ?? 0) / n) * ((countsB.get(cat) ?? 0) / n);
     }
     kappa = pe === 1 ? (po === 1 ? 1 : 0) : (po - pe) / (1 - pe);
   }

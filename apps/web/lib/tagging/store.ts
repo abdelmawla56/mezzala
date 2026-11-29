@@ -292,15 +292,21 @@ export async function getAnnotations(
       return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
     }
 
-    // 2. Fetch sync anchors for dynamic period_ms re-derivation
-    const anchorsRes = await c.query(
-      `SELECT sa.period, sa.kind, sa.video_ms, sa.period_ms
-         FROM sync_anchor sa
-         JOIN sync_set ss ON ss.id = sa.sync_set_id
-        WHERE ss.match_id = $1 AND ss.club_id = $2
-        ORDER BY sa.period, sa.video_ms ASC`,
+    // 2. Fetch sync anchors for the latest sync_set for dynamic period_ms re-derivation
+    const latestSyncRes = await c.query(
+      `SELECT id FROM sync_set WHERE match_id = $1 AND club_id = $2 ORDER BY version DESC LIMIT 1`,
       [matchId, clubId]
     );
+    const latestSyncId = latestSyncRes.rows[0]?.id ?? null;
+    const anchorsRes = latestSyncId
+      ? await c.query(
+          `SELECT period, kind, video_ms, period_ms
+             FROM sync_anchor
+            WHERE sync_set_id = $1 AND club_id = $2
+            ORDER BY period, video_ms ASC`,
+          [latestSyncId, clubId]
+        )
+      : { rows: [] };
     const anchors = anchorsRes.rows;
 
     // 3. Query current annotations
@@ -692,8 +698,12 @@ export async function getProfile(
         },
         stats: {
           total_annotations: statsRes.rows[0]?.total_annotations ?? 0,
-          events_per_hour: 45.0, // Baseline pilot estimate (Pack §4.1)
-          correction_rate: 0.04, // Baseline pilot tolerance (Pack §4.1)
+          events_per_hour: null,
+          correction_rate: null,
+          pilot_benchmarks: {
+            events_per_hour: 45.0, // Baseline pilot estimate (Pack §4.1)
+            correction_rate: 0.04, // Baseline pilot tolerance (Pack §4.1)
+          },
         },
       },
     };
@@ -755,6 +765,14 @@ export async function saveMatch(
       return { status: 404, error: "not_found", error_ar: "الفريق غير موجود" };
     }
 
+    let matchId = body.match_id;
+    if (matchId) {
+      const existsCheck = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [matchId, clubId]);
+      if (existsCheck.rows.length === 0) {
+        return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+      }
+    }
+
     // 409 duplicate check unless force: true
     if (!body.force) {
       let dupQuery = `
@@ -780,16 +798,19 @@ export async function saveMatch(
       }
     }
 
-    let matchId = body.match_id;
     if (matchId) {
-      await c.query(
+      const updRes = await c.query(
         `UPDATE tg_match
             SET match_date = $1, home_team_id = $2, away_team_id = $3,
                 competition = COALESCE($4, competition), venue = COALESCE($5, venue),
                 round = COALESCE($6, round)
-          WHERE id = $7 AND club_id = $8`,
+          WHERE id = $7 AND club_id = $8
+          RETURNING id`,
         [body.match_date, body.home_team_id, body.away_team_id, body.competition, body.venue, body.round, matchId, clubId]
       );
+      if (updRes.rows.length === 0) {
+        return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+      }
     } else {
       const code = body.code || `MATCH_${Date.now()}`;
       const res = await c.query(
@@ -874,7 +895,7 @@ export async function saveLineup(
   }
 ): Promise<StoreResult> {
   return withTenant(pool, clubId, async (c) => {
-    if (!body.match_id || !body.side || body.expected_version === undefined || !Array.isArray(body.players)) {
+    if (!body.match_id || !body.side || body.expected_version === undefined || !Array.isArray(body.players) || body.players.length === 0) {
       return { status: 400, error: "invalid_request", error_ar: "بيانات التشكيلة غير مكتملة" };
     }
 
@@ -1427,22 +1448,50 @@ export async function annotate(
     }
 
     // b. Inside a replay/exclusion via media_exclusion
-    const exclCheck = await c.query(
-      `SELECT 1 FROM media_exclusion me
-         JOIN sync_set ss ON ss.id = me.sync_set_id
-        WHERE ss.match_id = $1 AND me.club_id = $2 AND $3 >= me.start_video_ms AND $3 <= me.end_video_ms`,
-      [pass.match_id, clubId, body.video_ms]
+    // Resolve latest sync_set for this match (#68)
+    const latestSyncRes = await c.query(
+      `SELECT id FROM sync_set WHERE match_id = $1 AND club_id = $2 ORDER BY version DESC LIMIT 1`,
+      [pass.match_id, clubId]
     );
-    if (exclCheck.rows.length > 0) {
-      return { status: 400, error: "inside_exclusion", error_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض" };
+    const latestSyncId = latestSyncRes.rows[0]?.id ?? null;
+
+    // b. Inside exclusion (latest sync_set only)
+    if (latestSyncId) {
+      const exclCheck = await c.query(
+        `SELECT 1 FROM media_exclusion
+          WHERE sync_set_id = $1 AND club_id = $2 AND $3 >= start_video_ms AND $3 <= end_video_ms`,
+        [latestSyncId, clubId, body.video_ms]
+      );
+      if (exclCheck.rows.length > 0) {
+        return { status: 400, error: "inside_exclusion", error_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض" };
+      }
     }
 
-    // c. Player not in the lineup
+    // Fetch anchors for the latest sync_set (needed for period_ms & timeline comparison)
+    const anchorsRes = latestSyncId
+      ? await c.query(
+          `SELECT period, kind, video_ms, period_ms
+             FROM sync_anchor
+            WHERE sync_set_id = $1 AND club_id = $2
+            ORDER BY period, video_ms ASC`,
+          [latestSyncId, clubId]
+        )
+      : { rows: [] };
+    const anchors = anchorsRes.rows;
+    const derivedPeriodMs = derive(body.video_ms, anchors);
+
+    let activePeriod = 1;
+    const latestAnchor = [...anchors].reverse().find((a) => Number(a.video_ms) <= body.video_ms);
+    if (latestAnchor) activePeriod = Number(latestAnchor.period);
+
+    // c. Player not in the latest lineup version (#64)
     const playerKey = body.player_key || (body.participants?.actor ? String(body.participants.actor) : undefined);
     const shirt = body.shirt;
 
     if (playerKey || shirt !== undefined) {
-      let lineupQuery = "SELECT * FROM tg_lineup WHERE match_id = $1 AND side = $2 AND club_id = $3";
+      let lineupQuery = `SELECT * FROM tg_lineup
+                          WHERE match_id = $1 AND side = $2 AND club_id = $3
+                            AND version = (SELECT COALESCE(MAX(version), 0) FROM tg_lineup WHERE match_id = $1 AND side = $2 AND club_id = $3)`;
       const lineupParams: any[] = [pass.match_id, body.side, clubId];
       if (playerKey && shirt !== undefined) {
         lineupQuery += " AND (player_key = $4 OR shirt = $5)";
@@ -1459,11 +1508,10 @@ export async function annotate(
         return { status: 400, error: "player_not_in_lineup", error_ar: "اللاعب غير مسجل في تشكيلة الفريق" };
       }
 
-      // d. Player not on the pitch at that moment (using substitutions and red cards from non-withdrawn timeline rows)
+      // d. Player not on the pitch at that moment (#75: do not treat missing data.video_ms as 0)
       const pRow = playerLineup.rows[0];
       const isStarter = pRow.starter === true;
 
-      // Query non-withdrawn substitutions and cards for this match occurring at or before video_ms
       const timelineEvents = await c.query(
         `SELECT * FROM tg_timeline
           WHERE match_id = $1 AND club_id = $2
@@ -1473,9 +1521,16 @@ export async function annotate(
                 FROM tg_timeline
                WHERE match_id = $1 AND club_id = $2 AND withdrawn = true
             )
-            AND COALESCE((data->>'video_ms')::bigint, 0) <= $3
+            AND (
+              (data->>'video_ms' IS NOT NULL AND (data->>'video_ms')::bigint <= $3)
+              OR (
+                data->>'video_ms' IS NULL
+                AND $5::bigint IS NOT NULL
+                AND (period < $4 OR (period = $4 AND period_ms <= $5))
+              )
+            )
           ORDER BY period ASC, period_ms ASC, id ASC`,
-        [pass.match_id, clubId, body.video_ms]
+        [pass.match_id, clubId, body.video_ms, activePeriod, derivedPeriodMs]
       );
 
       let onPitch = isStarter;
@@ -1534,22 +1589,39 @@ export async function annotate(
       }
     }
 
-    // f. Derive period_ms with derive(video_ms, anchors), never trust client
-    const anchorsRes = await c.query(
-      `SELECT sa.period, sa.kind, sa.video_ms, sa.period_ms
-         FROM sync_anchor sa
-         JOIN sync_set ss ON ss.id = sa.sync_set_id
-        WHERE ss.match_id = $1 AND ss.club_id = $2
-        ORDER BY sa.period, sa.video_ms ASC`,
-      [pass.match_id, clubId]
-    );
-    const anchors = anchorsRes.rows;
-    const derivedPeriodMs = derive(body.video_ms, anchors);
+    // Validate qualifier values against allowed_values and value_sets (#63)
+    const allowedMap = termSpec.allowed_values || {};
+    const valueSets = taxData.value_sets || {};
+    const qInput = body.qualifiers || {};
+    for (const [fieldName, val] of Object.entries(qInput)) {
+      if (val === undefined || val === null) continue;
+      const allowedList =
+        allowedMap[fieldName] ??
+        valueSets[`${body.term_code}.${fieldName}`] ??
+        valueSets[fieldName];
+      if (Array.isArray(allowedList) && !allowedList.includes(val)) {
+        return {
+          status: 400,
+          error: "invalid_field_value",
+          error_ar: `قيمة غير صالحة '${val}' للحقل '${fieldName}'`,
+        };
+      }
+    }
 
-    // Determine period
-    let activePeriod = 1;
-    const latestAnchor = [...anchors].reverse().find((a) => a.video_ms <= body.video_ms);
-    if (latestAnchor) activePeriod = latestAnchor.period;
+    // Apply pass defaults and derive receiver (#67)
+    const qualifiersOut: Record<string, any> = { ...(body.qualifiers || {}) };
+    const participantsOut: Record<string, any> = { ...(body.participants || {}) };
+    if (body.term_code === "pass") {
+      if (qualifiersOut.height === undefined) qualifiersOut.height = "ground";
+      if (qualifiersOut.restart === undefined) qualifiersOut.restart = "none";
+      if (qualifiersOut.outcome === "completed") {
+        if (participantsOut.intended_recipient !== undefined && participantsOut.receiver === undefined) {
+          participantsOut.receiver = participantsOut.intended_recipient;
+        }
+      } else {
+        delete participantsOut.receiver;
+      }
+    }
 
     const kind = body.kind || (termSpec?.kind === "interval" ? "interval" : "event");
 
@@ -1604,8 +1676,8 @@ export async function annotate(
         derivedPeriodMs,
         body.term_code,
         body.side,
-        JSON.stringify(body.qualifiers || {}),
-        JSON.stringify(body.participants || {}),
+        JSON.stringify(qualifiersOut),
+        JSON.stringify(participantsOut),
         JSON.stringify(body.links || []),
         JSON.stringify(body.context || {}),
         body.location_state || "entered",
@@ -1709,9 +1781,11 @@ export async function reviseAnnotation(
       return { status: 400, error: "term_code_immutable", error_ar: "لا يمكن تغيير رمز المصطلح أثناء التعديل" };
     }
 
+    let nextPeriod = latestRev.period;
     let nextPeriodMs = latestRev.period_ms;
     if (body.video_ms !== undefined && body.video_ms !== Number(latestRev.video_ms)) {
-      if (!Number.isFinite(body.video_ms) || body.video_ms < 0) {
+      const nextVideoMs = body.video_ms;
+      if (!Number.isFinite(nextVideoMs) || nextVideoMs < 0) {
         return { status: 400, error: "invalid_video_ms", error_ar: "وقت الفيديو غير صالح" };
       }
       const mediaRes = await c.query(
@@ -1720,29 +1794,38 @@ export async function reviseAnnotation(
           ORDER BY id ASC LIMIT 1`,
         [ann.match_id, clubId]
       );
-      if (mediaRes.rows.length > 0 && body.video_ms > Number(mediaRes.rows[0].duration_ms)) {
+      if (mediaRes.rows.length > 0 && nextVideoMs > Number(mediaRes.rows[0].duration_ms)) {
         return { status: 400, error: "capture_after_video_end", error_ar: "وقت الالتقاط بعد نهاية الفيديو" };
       }
-      const exclRes = await c.query(
-        `SELECT 1 FROM media_exclusion me
-           JOIN sync_set ss ON ss.id = me.sync_set_id
-          WHERE ss.match_id = $1 AND me.club_id = $2
-            AND $3 >= me.start_video_ms AND $3 <= me.end_video_ms
-          LIMIT 1`,
-        [ann.match_id, clubId, body.video_ms]
-      );
-      if (exclRes.rows.length > 0) {
-        return { status: 400, error: "inside_exclusion", error_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض" };
-      }
-      const anchorsRes = await c.query(
-        `SELECT sa.period, sa.kind, sa.video_ms, sa.period_ms
-           FROM sync_anchor sa
-           JOIN sync_set ss ON ss.id = sa.sync_set_id
-          WHERE ss.match_id = $1 AND ss.club_id = $2
-          ORDER BY sa.period, sa.video_ms ASC`,
+      const latestSyncRes = await c.query(
+        `SELECT id FROM sync_set WHERE match_id = $1 AND club_id = $2 ORDER BY version DESC LIMIT 1`,
         [ann.match_id, clubId]
       );
-      nextPeriodMs = derive(body.video_ms, anchorsRes.rows);
+      const latestSyncId = latestSyncRes.rows[0]?.id ?? null;
+      if (latestSyncId) {
+        const exclRes = await c.query(
+          `SELECT 1 FROM media_exclusion
+            WHERE sync_set_id = $1 AND club_id = $2
+              AND $3 >= start_video_ms AND $3 <= end_video_ms
+            LIMIT 1`,
+          [latestSyncId, clubId, nextVideoMs]
+        );
+        if (exclRes.rows.length > 0) {
+          return { status: 400, error: "inside_exclusion", error_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض" };
+        }
+        const anchorsRes = await c.query(
+          `SELECT period, kind, video_ms, period_ms
+             FROM sync_anchor
+            WHERE sync_set_id = $1 AND club_id = $2
+            ORDER BY period, video_ms ASC`,
+          [latestSyncId, clubId]
+        );
+        nextPeriodMs = derive(nextVideoMs, anchorsRes.rows);
+        const latestAnchor = [...anchorsRes.rows].reverse().find((a) => Number(a.video_ms) <= nextVideoMs);
+        if (latestAnchor) nextPeriod = Number(latestAnchor.period);
+      } else {
+        nextPeriodMs = null;
+      }
     }
 
     const nextRev = latestRev.rev + 1;
@@ -1763,7 +1846,7 @@ export async function reviseAnnotation(
           newState,
           body.video_ms !== undefined ? body.video_ms : latestRev.video_ms,
           body.video_end_ms !== undefined ? body.video_end_ms : latestRev.video_end_ms,
-          latestRev.period,
+          nextPeriod,
           nextPeriodMs,
           latestRev.term_code,
           latestRev.side,
@@ -1960,9 +2043,21 @@ export async function saveTemplate(
       return { status: 400, error: "invalid_request", error_ar: "بيانات القالب غير مكتملة" };
     }
 
-    // 1. Validate layout JSON only references existing term codes
-    const taxData = getTaxonomyData();
-    const validTerms = new Set(Object.keys(taxData.terms || {}));
+    // 1. Resolve taxonomy_version_id first so layout terms validate against that version (#58)
+    let taxVerId = body.taxonomy_version_id;
+    if (!taxVerId) {
+      const tvRes = await c.query("SELECT id FROM taxonomy_version ORDER BY id DESC LIMIT 1");
+      taxVerId = tvRes.rows[0]?.id || 1;
+    }
+
+    const dbTermsRes = await c.query(
+      "SELECT code FROM taxonomy_term WHERE taxonomy_version_id = $1",
+      [taxVerId]
+    );
+    const validTerms =
+      dbTermsRes.rows.length > 0
+        ? new Set(dbTermsRes.rows.map((r: any) => String(r.code)))
+        : new Set(Object.keys(getTaxonomyData().terms || {}));
 
     const extractTerms = (obj: any): string[] => {
       const found: string[] = [];
@@ -2018,13 +2113,6 @@ export async function saveTemplate(
     const currentVer = Number(verRes.rows[0].cur_ver);
     if (currentVer !== body.expected_rev) {
       return { status: 409, error: "conflict", error_ar: "تعارض في إصدار القالب (expected_rev غير متطابق)" };
-    }
-
-    // 4. Resolve taxonomy_version_id
-    let taxVerId = body.taxonomy_version_id;
-    if (!taxVerId) {
-      const tvRes = await c.query("SELECT id FROM taxonomy_version ORDER BY id DESC LIMIT 1");
-      taxVerId = tvRes.rows[0]?.id || 1;
     }
 
     const nextVer = currentVer + 1;
