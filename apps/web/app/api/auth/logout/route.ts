@@ -1,6 +1,6 @@
 // apps/web/app/api/auth/logout/route.ts
 import { signOut } from "../../../../lib/auth.ts";
-import { apiResponse } from "../../../../lib/tg/core.ts";
+import { apiError, apiResponse } from "../../../../lib/tg/core.ts";
 
 export async function POST(req: Request) {
   let rawToken: string | null = null;
@@ -16,10 +16,15 @@ export async function POST(req: Request) {
   }
 
   if (rawToken) {
-    await signOut(rawToken).catch(() => {});
+    try {
+      await signOut(rawToken);
+    } catch {
+      return apiError("service_unavailable", 503, "الخدمة غير متاحة مؤقتاً");
+    }
   }
 
-  const cookieVal = `mz_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  const isProduction = process.env.NODE_ENV === "production" && process.env.ALLOW_INSECURE_COOKIE !== "true";
+  const cookieVal = `mz_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${isProduction ? "; Secure" : ""}`;
 
   return apiResponse(
     { ok: true, message: "logged out" },

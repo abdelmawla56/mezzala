@@ -140,7 +140,11 @@ export async function getQaQueue(
                   AND adj.status = 'open' AND a.id = ANY(adj.annotation_ids)
              ) AS has_open_adjudication
         FROM annotation a
-        JOIN annotation_revision ar ON ar.annotation_id = a.id
+        JOIN LATERAL (
+          SELECT * FROM annotation_revision r
+           WHERE r.annotation_id = a.id AND r.club_id = $2
+           ORDER BY r.rev DESC LIMIT 1
+        ) ar ON TRUE
         LEFT JOIN LATERAL (
           SELECT id, decision FROM qa_decision
            WHERE revision_id = ar.id AND club_id = $2
@@ -328,9 +332,9 @@ export async function getQaItem(
       }
     }
 
-    // 3. Fetch revisions with isOwn flag
+    // 3. Fetch revisions with isOwn flag (from revision's created_by, not annotation's author)
     const revsRes = await c.query(
-      `SELECT ar.*, (a.created_by = $2) AS is_own
+      `SELECT ar.*, (ar.created_by = $2) AS is_own
          FROM annotation_revision ar
          JOIN annotation a ON a.id = ar.annotation_id
         WHERE ar.annotation_id = $1 AND ar.club_id = $3
@@ -370,6 +374,7 @@ export async function getQaItem(
  */
 export async function getQaAdjudications(
   clubId: ClubId,
+  userId: number,
   matchId?: number
 ): Promise<QaResult> {
   return withTenant(pool, clubId, async (c) => {
@@ -378,6 +383,17 @@ export async function getQaAdjudications(
       if (mCheck.rows.length === 0) {
         return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
       }
+    }
+
+    // Blindness check: a blind_second pass holder cannot see adjudication questions or annotation_ids from opposing passes
+    const blindRes = await c.query(
+      `SELECT id, match_id FROM tagging_pass
+        WHERE user_id = $1 AND club_id = $2 AND purpose = 'blind_second'${matchId ? " AND match_id = $3" : ""}`,
+      matchId ? [userId, clubId, matchId] : [userId, clubId]
+    );
+    const blindByMatch = new Map<number, number>();
+    for (const r of blindRes.rows) {
+      blindByMatch.set(Number(r.match_id), Number(r.id));
     }
 
     let query = `
@@ -394,7 +410,29 @@ export async function getQaAdjudications(
     query += ` ORDER BY adj.id DESC`;
 
     const res = await c.query(query, params);
-    return { status: 200, data: res.rows };
+    if (blindByMatch.size === 0) {
+      return { status: 200, data: res.rows };
+    }
+
+    // Filter out any adjudication referencing annotations outside the requester's own blind pass
+    const filtered: any[] = [];
+    for (const adj of res.rows) {
+      const ownBlindPassId = blindByMatch.get(Number(adj.match_id));
+      if (!ownBlindPassId) {
+        filtered.push(adj);
+        continue;
+      }
+      const annIds: number[] = Array.isArray(adj.annotation_ids) ? adj.annotation_ids : [];
+      if (annIds.length === 0) continue;
+      const otherRes = await c.query(
+        `SELECT 1 FROM annotation WHERE id = ANY($1::int[]) AND club_id = $2 AND pass_id <> $3 LIMIT 1`,
+        [annIds, clubId, ownBlindPassId]
+      );
+      if (otherRes.rows.length === 0) {
+        filtered.push(adj);
+      }
+    }
+    return { status: 200, data: filtered };
   });
 }
 
@@ -609,7 +647,11 @@ async function computeSignoffState(c: PoolClient, clubId: ClubId, matchId: numbe
           AND ar.state = 'active'`,
       [countingPassIds, clubId]
     );
-    queueEmpty = revRes.rows.every((r) =>
+    const countingRows = revRes.rows.filter((r) => {
+      const cellPeriod = r.period !== null && r.period !== undefined ? Number(r.period) : 1;
+      return assignedMap.get(`${r.side}:${cellPeriod}:${r.term_code}`) === Number(r.pass_id);
+    });
+    queueEmpty = countingRows.every((r) =>
       isQaPassed(
         {
           id: Number(r.rev_id),
@@ -681,7 +723,13 @@ async function computeSignoffState(c: PoolClient, clubId: ClubId, matchId: numbe
     },
   };
 
-  const canSign = Object.values(checklist.blocking).every(Boolean);
+  const latestSignRes = await c.query(
+    `SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+    [matchId, clubId]
+  );
+  const alreadySigned = latestSignRes.rows[0]?.action === "sign";
+
+  const canSign = !alreadySigned && Object.values(checklist.blocking).every(Boolean);
   return { checklist, canSign };
 }
 
@@ -946,7 +994,13 @@ export async function checkContent(
     const q = content.qualifiers || {};
     const p = content.participants || {};
     for (const reqField of termSpec.required || []) {
-      const val = q[reqField] !== undefined ? q[reqField] : p[reqField];
+      let val: unknown;
+      if (reqField.startsWith("participant:")) {
+        const roleName = reqField.slice("participant:".length);
+        val = p[roleName] !== undefined ? p[roleName] : p[reqField];
+      } else {
+        val = q[reqField] !== undefined ? q[reqField] : p[reqField];
+      }
       if (val === undefined || val === null || val === "") {
         problems.push({
           code: "missing_required_field",
@@ -997,6 +1051,12 @@ async function loadAndCheckReviewTarget(
     return { error: { status: 404, error: "not_found", error_ar: "المراجعة غير موجودة" } };
   }
   const rev = revRes.rows[0];
+
+  // Lock match row BEFORE annotation row so decide/correct serialize cleanly with sign/freeze
+  await c.query(
+    `SELECT id FROM tg_match WHERE id = (SELECT match_id FROM annotation WHERE id = $1 AND club_id = $2) AND club_id = $2 FOR UPDATE`,
+    [rev.annotation_id, clubId]
+  );
 
   const annRes = await c.query(
     `SELECT * FROM annotation WHERE id = $1 AND club_id = $2 FOR UPDATE`,
@@ -1757,12 +1817,12 @@ export async function postQaFreeze(
   }
 
   return withTenant(pool, clubId, async (c) => {
-    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [matchId, clubId]);
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2 FOR UPDATE`, [matchId, clubId]);
     if (mRes.rows.length === 0) {
       return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
     }
 
-    const { countingPassIds } = await getLatestCountingPassIds(c, clubId, matchId);
+    const { assignedMap, countingPassIds } = await getLatestCountingPassIds(c, clubId, matchId);
     const passedRevisions: Array<{
       revision_id: number;
       annotation_id: number;
@@ -1803,6 +1863,10 @@ export async function postQaFreeze(
       );
 
       for (const r of revRes.rows) {
+        const cellPeriod = r.period !== null && r.period !== undefined ? Number(r.period) : 1;
+        if (assignedMap.get(`${r.side}:${cellPeriod}:${r.term_code}`) !== Number(r.pass_id)) {
+          continue;
+        }
         const ok = isQaPassed(
           {
             id: Number(r.rev_id),

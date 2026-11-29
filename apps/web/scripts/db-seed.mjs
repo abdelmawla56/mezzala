@@ -246,6 +246,7 @@ async function main() {
     const accounts = [];
 
     for (const u of SEED_USERS) {
+      const normEmail = u.email.toLowerCase().trim();
       const res = await client.query(
         `INSERT INTO users (email, name, name_ar, role, shirt, password_hash)
          VALUES ($1, $2, $3, $4, $5, $6)
@@ -256,7 +257,7 @@ async function main() {
            shirt = EXCLUDED.shirt,
            password_hash = EXCLUDED.password_hash
          RETURNING id`,
-        [u.email, u.name, u.name_ar, u.role, u.shirt, passwordHash]
+        [normEmail, u.name, u.name_ar, u.role, u.shirt, passwordHash]
       );
       accounts.push({ id: res.rows[0].id, email: u.email, role: u.role, name: u.name, password: DEFAULT_PASSWORD });
     }

@@ -2563,8 +2563,10 @@ describe("Phase 2: /api/tagging GET Ops Specification Compliance (Pack §4.1)", 
       const noteData = await noteRes.json();
       expect(noteData.notes).toBe(noteText);
 
-      // 3. Verify in tagger_profile table
-      const dbProfile = await pool.query("SELECT notes FROM tagger_profile WHERE user_id = $1", [annotatorId]);
+      // 3. Verify in tagger_profile table (via withTenant since tagger_profile is now RLS-protected)
+      const dbProfile = await withTenant(pool, "GCLUB", (c) =>
+        c.query("SELECT notes FROM tagger_profile WHERE user_id = $1 AND club_id = 'GCLUB'", [annotatorId])
+      );
       expect(dbProfile.rows[0].notes).toBe(noteText);
     });
   });

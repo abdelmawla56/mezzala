@@ -133,10 +133,22 @@ export async function ingestJobResults(
     asset = upd.rows[0];
   }
 
-  // 2. Probe result ingestion
+  // 2. Probe result ingestion (write only non-null results)
   if (probeJob && probeJob.status === "succeeded" && probeJob.result) {
     const p = probeJob.result;
-    if (asset.duration_ms === null || asset.width === null || asset.container === null) {
+    const probeFields = [
+      "duration_ms",
+      "width",
+      "height",
+      "fps",
+      "video_codec",
+      "audio_codec",
+      "bit_rate",
+      "container",
+      "keyframe_max_gap_s",
+    ] as const;
+    const hasNewNonNull = probeFields.some((f) => p[f] != null && asset[f] === null);
+    if (hasNewNonNull) {
       const upd = await c.query(
         `UPDATE media_asset
             SET duration_ms        = COALESCE(duration_ms, $1),
@@ -363,6 +375,10 @@ export async function checkPlay(
     if (!isOwnClip) {
       return { allowed: false, reason: "not_own_clip" };
     }
+
+    // ASSUMED (Round 1c): A presigned URL for the whole match video is NOT a player's "own clip".
+    // Refuse player playback until clip-scoped rendering exists.
+    return { allowed: false, reason: "clip_rendering_unavailable" };
   }
 
   return { allowed: true };
@@ -383,7 +399,7 @@ export async function getMediaPlay(
   if (!assetId) {
     return { status: 400, error: "asset_id_required", error_ar: "معرف الوسائط مطلوب" };
   }
-  if (!Number.isFinite(expiresIn) || expiresIn <= 0 || expiresIn > MAX_PLAY_EXPIRES_S) {
+  if (!Number.isFinite(expiresIn) || expiresIn < 1 || expiresIn > MAX_PLAY_EXPIRES_S) {
     return {
       status: 400,
       error: "invalid_expiry",
@@ -400,6 +416,13 @@ export async function getMediaPlay(
     const { asset, ready } = ingested;
     const playCheck = await checkPlay(c, clubId, userId, userRole, asset, annId);
     if (!playCheck.allowed) {
+      if (playCheck.reason === "clip_rendering_unavailable") {
+        return {
+          status: 403,
+          error: "clip_rendering_unavailable",
+          error_ar: "تشغيل المقاطع للاعبين غير متاح حتى تفعيل قص المقاطع الفردية",
+        };
+      }
       return {
         status: 403,
         error: "forbidden",
@@ -509,20 +532,21 @@ export async function startMediaUpload(
       return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
     }
 
-    // 2. Active rights_record check
+    // 2. Active rights_record check (must be active, valid_from <= NOW(), unexpired, same club, same match or club-wide)
     let rightsQuery = `
       SELECT * FROM rights_record
        WHERE club_id = $1
          AND status = 'active'
+         AND valid_from <= NOW()
          AND (valid_to IS NULL OR valid_to > NOW())
+         AND (match_id = $2 OR match_id IS NULL)
     `;
-    const params: any[] = [clubId];
+    const params: any[] = [clubId, body.match_id];
     if (body.rights_record_id) {
-      rightsQuery += ` AND id = $2`;
+      rightsQuery += ` AND id = $3`;
       params.push(body.rights_record_id);
     } else {
-      rightsQuery += ` AND (match_id = $2 OR match_id IS NULL) ORDER BY match_id NULLS LAST, id DESC LIMIT 1`;
-      params.push(body.match_id);
+      rightsQuery += ` ORDER BY match_id NULLS LAST, id DESC LIMIT 1`;
     }
 
     const rightsRes = await c.query(rightsQuery, params);
@@ -604,14 +628,29 @@ export async function getMediaParts(
   endPart: number,
   expiresIn = MAX_PART_EXPIRES_S
 ): Promise<MediaResult> {
-  if (!assetId || !Number.isInteger(startPart) || !Number.isInteger(endPart) || startPart < 1 || endPart < startPart || endPart - startPart > 100) {
+  if (
+    !assetId ||
+    !Number.isSafeInteger(startPart) ||
+    !Number.isSafeInteger(endPart) ||
+    startPart < 1 ||
+    endPart > 10000 ||
+    endPart < startPart ||
+    endPart - startPart > 100
+  ) {
     return {
       status: 400,
       error: "invalid_part_range",
-      error_ar: "نطاق أجزاء الرفع غير صالح",
+      error_ar: "نطاق أجزاء الرفع غير صالح (1..10000)",
     };
   }
-  const exp = Math.min(Math.max(1, Math.floor(expiresIn)), MAX_PART_EXPIRES_S);
+  if (!Number.isFinite(expiresIn) || expiresIn < 1 || expiresIn > MAX_PART_EXPIRES_S) {
+    return {
+      status: 400,
+      error: "invalid_expiry",
+      error_ar: `مدة صلاحية رابط الرفع يجب أن تكون بين 1 و ${MAX_PART_EXPIRES_S} ثانية`,
+    };
+  }
+  const exp = Math.floor(expiresIn);
 
   return withTenant(pool, clubId, async (c) => {
     const res = await c.query(
@@ -683,15 +722,64 @@ export async function finishMediaUpload(
     if (!asset.storage_key) {
       return { status: 400, error: "invalid_asset", error_ar: "ملف الوسائط لا يملك مفتاح تخزين" };
     }
+    if (asset.upload_state === "failed") {
+      return {
+        status: 409,
+        error: "upload_failed",
+        error_ar: "لا يمكن إنهاء رفع فاشل، يرجى بدء رفع جديد",
+      };
+    }
+
+    if (body.parts !== undefined) {
+      if (!Array.isArray(body.parts)) {
+        return { status: 400, error: "invalid_parts", error_ar: "قائمة الأجزاء غير صالحة" };
+      }
+      for (const p of body.parts) {
+        if (
+          !p ||
+          !Number.isSafeInteger(p.PartNumber) ||
+          p.PartNumber < 1 ||
+          p.PartNumber > 10000 ||
+          typeof p.ETag !== "string" ||
+          p.ETag.length === 0
+        ) {
+          return {
+            status: 400,
+            error: "invalid_parts",
+            error_ar: "رقم الجزء يجب أن يكون عدداً صحيحاً بين 1 و 10000",
+          };
+        }
+      }
+    }
 
     if (process.env.MZ_STORAGE !== "local") {
       if (body.parts && body.parts.length > 0 && asset.upload_state === "uploading" && asset.upload_part_data?.uploadId) {
-        await completeMultipart(
-          clubId,
-          asset.storage_key,
-          String(asset.upload_part_data.uploadId),
-          body.parts
-        );
+        const uploadId = String(asset.upload_part_data.uploadId);
+        // Check combined size from listParts before completing
+        try {
+          const uploadedParts = await listParts(clubId, asset.storage_key, uploadId);
+          const totalPartBytes = uploadedParts.reduce((acc, p) => acc + (p.Size || 0), 0);
+          if (totalPartBytes > MAX_UPLOAD_BYTES) {
+            return {
+              status: 400,
+              error: "file_too_large",
+              error_ar: "الحجم الإجمالي للأجزاء يتجاوز الحد الأقصى 20 جيجابايت",
+            };
+          }
+        } catch (err: any) {
+          if (err?.name !== "NoSuchUpload" && err?.Code !== "NoSuchUpload") {
+            throw err;
+          }
+        }
+
+        try {
+          await completeMultipart(clubId, asset.storage_key, uploadId, body.parts);
+        } catch (err: any) {
+          if (err?.name !== "NoSuchUpload" && err?.Code !== "NoSuchUpload") {
+            throw err;
+          }
+          // NoSuchUpload: fall through to head() check below
+        }
       }
 
       let headMeta;
@@ -702,6 +790,14 @@ export async function finishMediaUpload(
           status: 400,
           error: "object_not_found",
           error_ar: "لم يتم العثور على الملف المرفوع في التخزين",
+        };
+      }
+
+      if (headMeta.contentLength > MAX_UPLOAD_BYTES) {
+        return {
+          status: 400,
+          error: "file_too_large",
+          error_ar: "حجم الملف يتجاوز الحد الأقصى 20 جيجابايت",
         };
       }
 
@@ -721,16 +817,6 @@ export async function finishMediaUpload(
         };
       }
     }
-
-    await c.query(
-      `UPDATE media_asset SET upload_state = 'completed' WHERE id = $1 AND club_id = $2`,
-      [asset.id, clubId]
-    );
-
-    await writeAudit(c, userId, clubId, "MEDIA_FINISH", "media_asset", String(asset.id), {
-      key: asset.storage_key,
-      expected_sha256: body.expected_sha256 ?? null,
-    });
 
     const assetRef = String(asset.id);
     const hashJob = await enqueue(
@@ -761,6 +847,18 @@ export async function finishMediaUpload(
       { key: asset.storage_key },
       `finish:${assetRef}:thumbnails`
     );
+
+    if (asset.upload_state !== "completed") {
+      await c.query(
+        `UPDATE media_asset SET upload_state = 'completed' WHERE id = $1 AND club_id = $2`,
+        [asset.id, clubId]
+      );
+    }
+
+    await writeAudit(c, userId, clubId, "MEDIA_FINISH", "media_asset", String(asset.id), {
+      key: asset.storage_key,
+      expected_sha256: body.expected_sha256 ?? null,
+    });
 
     return {
       status: 200,

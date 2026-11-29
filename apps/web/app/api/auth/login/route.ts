@@ -10,36 +10,43 @@ function isValidOrigin(req: Request): boolean {
   try {
     const originUrl = new URL(origin);
     const allowedUrl = new URL(allowedOrigin);
-    if (originUrl.host === allowedUrl.host) return true;
-
-    const host = req.headers.get("host");
-    if (host && originUrl.host === host) return true;
+    if (originUrl.origin === allowedUrl.origin) return true;
   } catch {}
 
   return false;
 }
 
 export async function POST(req: Request) {
-  // 1. Strict Origin check
+  // 1. Strict Origin check (scheme + host + port)
   if (!isValidOrigin(req)) {
     return apiError("invalid_origin", 403);
   }
 
-  // 2. Strict Content-Type enforcement
+  // 2. Strict Content-Type enforcement (exact media type)
   const contentType = req.headers.get("content-type") || "";
-  if (!contentType.includes("application/json")) {
+  const mediaType = contentType.split(";")[0].trim().toLowerCase();
+  if (mediaType !== "application/json") {
     return apiError("content_type_required", 415);
   }
 
-  // 3. Body parse
-  let body: any = {};
+  // 3. Body parse & runtime schema validation
+  let body: unknown = null;
   try {
     body = await req.json();
   } catch {
     return apiError("invalid_request", 400, "صيغة JSON غير صحيحة");
   }
 
-  const { email, password } = body;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return apiError("invalid_request", 400, "الطلب غير صالح");
+  }
+  const rawEmail = (body as Record<string, unknown>).email;
+  const rawPassword = (body as Record<string, unknown>).password;
+  if (typeof rawEmail !== "string" || typeof rawPassword !== "string") {
+    return apiError("invalid_request", 400, "البريد الإلكتروني وكلمة المرور يجب أن يكونا نصاً");
+  }
+  const email = rawEmail.trim();
+  const password = rawPassword;
   if (!email || !password) {
     return apiError("invalid_credentials", 400, "البريد الإلكتروني وكلمة المرور مطلوبان");
   }
@@ -54,8 +61,9 @@ export async function POST(req: Request) {
     return apiError(result.error || "invalid_credentials", result.status || 401);
   }
 
-  // Cookie: mz_session, httpOnly, sameSite lax, 7-day max-age
-  const cookieVal = `mz_session=${result.token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`;
+  // Cookie: mz_session, httpOnly, sameSite lax, 7-day max-age, Secure in production
+  const isProduction = process.env.NODE_ENV === "production" && process.env.ALLOW_INSECURE_COOKIE !== "true";
+  const cookieVal = `mz_session=${result.token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800${isProduction ? "; Secure" : ""}`;
 
   return apiResponse(
     { ok: true, user: result.user },

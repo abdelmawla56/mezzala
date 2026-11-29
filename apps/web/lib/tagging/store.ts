@@ -328,11 +328,12 @@ export async function getAnnotations(
     const res = await c.query(query, params);
 
     // Re-derive period_ms on the fly from sync anchors per Pack §4.3 (time.ts:14-20)
+    // A derive() null stays null (out of play / before kickoff / between periods)
     const annotations = res.rows.map((row) => {
       const derivedPeriodMs = derive(Number(row.video_ms), anchors);
       return {
         ...row,
-        period_ms: derivedPeriodMs !== null ? derivedPeriodMs : (row.period_ms !== null ? Number(row.period_ms) : Number(row.video_ms)),
+        period_ms: derivedPeriodMs,
       };
     });
 
@@ -531,9 +532,10 @@ export async function getTaggers(clubId: ClubId) {
       `SELECT u.id, u.email, u.role, u.name, u.name_ar,
               tp.bio, tp.languages, tp.notes
          FROM users u
-         LEFT JOIN tagger_profile tp ON tp.user_id = u.id
+         LEFT JOIN tagger_profile tp ON tp.user_id = u.id AND tp.club_id = $1
         WHERE u.role IN ('annotator', 'qa_lead', 'analyst')
-        ORDER BY u.name ASC`
+        ORDER BY u.name ASC`,
+      [clubId]
     );
 
     const invitesRes = await c.query(
@@ -653,9 +655,9 @@ export async function getProfile(
       `SELECT u.id, u.email, u.role, u.name, u.name_ar,
               tp.bio, tp.languages, tp.calibration, tp.notes
          FROM users u
-         LEFT JOIN tagger_profile tp ON tp.user_id = u.id
+         LEFT JOIN tagger_profile tp ON tp.user_id = u.id AND tp.club_id = $2
         WHERE u.id = $1`,
-      [targetUserId]
+      [targetUserId, clubId]
     );
 
     if (userRes.rows.length === 0) {
@@ -916,12 +918,18 @@ export async function saveLineup(
     const nextVersion = currentVersion + 1;
 
     // Append-only INSERT into tg_lineup
-    for (const p of body.players) {
-      const label = labels_dropped ? `P${p.shirt ?? p.player_key}` : p.label;
+    for (let idx = 0; idx < body.players.length; idx++) {
+      const p = body.players[idx];
+      const label = labels_dropped
+        ? (p.shirt != null ? `P${p.shirt}` : `P#${idx + 1}`)
+        : p.label;
+      const playerKey = labels_dropped
+        ? `${body.side}-${p.shirt ?? `p${idx + 1}`}`
+        : p.player_key;
       await c.query(
         `INSERT INTO tg_lineup (club_id, match_id, side, version, shirt, label, player_key, position_code, starter)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [clubId, body.match_id, body.side, nextVersion, p.shirt ?? null, label, p.player_key, p.position_code ?? null, p.starter ?? true]
+        [clubId, body.match_id, body.side, nextVersion, p.shirt ?? null, label, playerKey, p.position_code ?? null, p.starter ?? true]
       );
     }
 
@@ -1360,29 +1368,7 @@ export async function annotate(
       return { status: 400, error: "invalid_request", error_ar: "بيانات الحدث غير كاملة" };
     }
 
-    // 1. Idempotency on client_op_id
-    const existing = await c.query(
-      `SELECT a.id, a.client_op_id, a.match_id, a.pass_id, ar.id AS revision_id, ar.rev, ar.term_code, ar.video_ms, ar.period_ms, ar.state
-         FROM annotation a
-         JOIN annotation_revision ar ON ar.annotation_id = a.id
-        WHERE a.client_op_id = $1 AND a.club_id = $2
-        ORDER BY ar.rev DESC LIMIT 1`,
-      [body.client_op_id, clubId]
-    );
-    if (existing.rows.length > 0) {
-      return {
-        status: 200,
-        data: {
-          success: true,
-          idempotent: true,
-          annotation_id: existing.rows[0].id,
-          revision_id: existing.rows[0].revision_id,
-          period_ms: Number(existing.rows[0].period_ms),
-        },
-      };
-    }
-
-    // 2. Fetch pass and verify owner + open status
+    // 1. Fetch pass and verify owner + open status BEFORE client_op_id replay lookup
     const passRes = await c.query("SELECT * FROM tagging_pass WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
     if (passRes.rows.length === 0) {
       return { status: 404, error: "not_found", error_ar: "الوسم غير موجود" };
@@ -1392,6 +1378,29 @@ export async function annotate(
     if (pass.user_id !== userId) {
       return { status: 403, error: "forbidden", error_ar: "الوسم متاح لمالكه فقط" };
     }
+
+    // 2. Idempotency on client_op_id (scoped to club + verified pass)
+    const existing = await c.query(
+      `SELECT a.id, a.client_op_id, a.match_id, a.pass_id, ar.id AS revision_id, ar.rev, ar.term_code, ar.video_ms, ar.period_ms, ar.state
+         FROM annotation a
+         JOIN annotation_revision ar ON ar.annotation_id = a.id
+        WHERE a.client_op_id = $1 AND a.club_id = $2 AND a.pass_id = $3
+        ORDER BY ar.rev DESC LIMIT 1`,
+      [body.client_op_id, clubId, pass.id]
+    );
+    if (existing.rows.length > 0) {
+      return {
+        status: 200,
+        data: {
+          success: true,
+          idempotent: true,
+          annotation_id: existing.rows[0].id,
+          revision_id: existing.rows[0].revision_id,
+          period_ms: existing.rows[0].period_ms !== null ? Number(existing.rows[0].period_ms) : null,
+        },
+      };
+    }
+
     if (pass.status !== "open") {
       return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق أو تم تسليمه" };
     }
@@ -1497,11 +1506,24 @@ export async function annotate(
     // e. Required fields from taxonomy-fields.json
     const taxData = getTaxonomyData();
     const termSpec = taxData.terms?.[body.term_code];
-    if (termSpec && Array.isArray(termSpec.required)) {
+    if (!termSpec) {
+      return {
+        status: 400,
+        error: "invalid_term_code",
+        error_ar: `المصطلح '${body.term_code}' غير معرف`,
+      };
+    }
+    if (Array.isArray(termSpec.required)) {
       const q = body.qualifiers || {};
       const p = body.participants || {};
       for (const reqField of termSpec.required) {
-        const val = q[reqField] !== undefined ? q[reqField] : (p[reqField] !== undefined ? p[reqField] : (body as any)[reqField]);
+        let val: unknown;
+        if (reqField.startsWith("participant:")) {
+          const roleName = reqField.slice("participant:".length);
+          val = p[roleName] !== undefined ? p[roleName] : p[reqField];
+        } else {
+          val = q[reqField] !== undefined ? q[reqField] : (p[reqField] !== undefined ? p[reqField] : (body as any)[reqField]);
+        }
         if (val === undefined || val === null || val === "") {
           return {
             status: 400,
@@ -1531,11 +1553,11 @@ export async function annotate(
 
     const kind = body.kind || (termSpec?.kind === "interval" ? "interval" : "event");
 
-    // Append-only INSERT into annotation (handles simultaneous concurrency on client_op_id)
+    // Append-only INSERT into annotation (handles simultaneous concurrency on client_op_id per club)
     const annRes = await c.query(
       `INSERT INTO annotation (club_id, match_id, kind, origin, pass_id, created_by, client_op_id)
        VALUES ($1, $2, $3, 'human', $4, $5, $6)
-       ON CONFLICT (client_op_id) DO NOTHING
+       ON CONFLICT (club_id, client_op_id) DO NOTHING
        RETURNING id`,
       [clubId, pass.match_id, kind, pass.id, userId, body.client_op_id]
     );
@@ -1687,6 +1709,42 @@ export async function reviseAnnotation(
       return { status: 400, error: "term_code_immutable", error_ar: "لا يمكن تغيير رمز المصطلح أثناء التعديل" };
     }
 
+    let nextPeriodMs = latestRev.period_ms;
+    if (body.video_ms !== undefined && body.video_ms !== Number(latestRev.video_ms)) {
+      if (!Number.isFinite(body.video_ms) || body.video_ms < 0) {
+        return { status: 400, error: "invalid_video_ms", error_ar: "وقت الفيديو غير صالح" };
+      }
+      const mediaRes = await c.query(
+        `SELECT duration_ms FROM media_asset
+          WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') AND duration_ms IS NOT NULL
+          ORDER BY id ASC LIMIT 1`,
+        [ann.match_id, clubId]
+      );
+      if (mediaRes.rows.length > 0 && body.video_ms > Number(mediaRes.rows[0].duration_ms)) {
+        return { status: 400, error: "capture_after_video_end", error_ar: "وقت الالتقاط بعد نهاية الفيديو" };
+      }
+      const exclRes = await c.query(
+        `SELECT 1 FROM media_exclusion me
+           JOIN sync_set ss ON ss.id = me.sync_set_id
+          WHERE ss.match_id = $1 AND me.club_id = $2
+            AND $3 >= me.start_video_ms AND $3 <= me.end_video_ms
+          LIMIT 1`,
+        [ann.match_id, clubId, body.video_ms]
+      );
+      if (exclRes.rows.length > 0) {
+        return { status: 400, error: "inside_exclusion", error_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض" };
+      }
+      const anchorsRes = await c.query(
+        `SELECT sa.period, sa.kind, sa.video_ms, sa.period_ms
+           FROM sync_anchor sa
+           JOIN sync_set ss ON ss.id = sa.sync_set_id
+          WHERE ss.match_id = $1 AND ss.club_id = $2
+          ORDER BY sa.period, sa.video_ms ASC`,
+        [ann.match_id, clubId]
+      );
+      nextPeriodMs = derive(body.video_ms, anchorsRes.rows);
+    }
+
     const nextRev = latestRev.rev + 1;
     const newState = body.withdraw ? "withdrawn" : "active";
 
@@ -1706,7 +1764,7 @@ export async function reviseAnnotation(
           body.video_ms !== undefined ? body.video_ms : latestRev.video_ms,
           body.video_end_ms !== undefined ? body.video_end_ms : latestRev.video_end_ms,
           latestRev.period,
-          latestRev.period_ms,
+          nextPeriodMs,
           latestRev.term_code,
           latestRev.side,
           JSON.stringify(body.qualifiers || latestRev.qualifiers || {}),
@@ -2067,6 +2125,11 @@ export async function createInvite(
     if (!body.email || !body.role || !ROLES.includes(body.role)) {
       return { status: 400, error: "invalid_request", error_ar: "البريد الإلكتروني والدور المطلوبان غير صالحين" };
     }
+    // Round 1a delegation rule: qa_lead may invite only annotator/analyst; only admin may invite qa_lead or admin
+    const QA_LEAD_INVITEABLE: Role[] = ["annotator", "analyst"];
+    if (userRole === "qa_lead" && !QA_LEAD_INVITEABLE.includes(body.role)) {
+      return { status: 403, error: "forbidden", error_ar: "قائد الجودة يمكنه دعوة المصنفين والمحللين فقط" };
+    }
 
     const rawToken = randomBytes(32).toString("hex");
     const tokenHash = createHash("sha256").update(rawToken).digest("hex");
@@ -2217,11 +2280,11 @@ export async function setProfileNote(
     if (userCheck.rows.length === 0) return { status: 404, error: "not_found", error_ar: "المستخدم غير موجود" };
 
     const res = await c.query(
-      `INSERT INTO tagger_profile (user_id, notes)
-       VALUES ($1, $2)
-       ON CONFLICT (user_id) DO UPDATE SET notes = EXCLUDED.notes
+      `INSERT INTO tagger_profile (club_id, user_id, notes)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (club_id, user_id) DO UPDATE SET notes = EXCLUDED.notes
        RETURNING id, user_id, notes`,
-      [body.user_id, body.note]
+      [clubId, body.user_id, body.note]
     );
 
     await auditLog(c, userId, clubId, "PROFILE_NOTE", "tagger_profile", res.rows[0].id);

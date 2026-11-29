@@ -155,3 +155,10 @@ Per Ground Rule 1:
 
 
 
+
+
+### 14. Round 1 Security & Integrity Assumptions
+- **`who(req)` Bearer Token Fallback (Kept):** `who(req)` in `apps/web/lib/tg/core.ts` checks `mz_session` cookie first and falls back to `Authorization: Bearer <token>` for non-browser/CLI/API clients and automated check scripts. Confirmed intentional.
+- **Invite Role Delegation (`createInvite`):** Pack §4.1 (p. 76) lists `qa_lead, admin` for `invite` without specifying role-delegation tiers. **ASSUMED:** `qa_lead` may only invite roles at or below `annotator`/`analyst`; only `admin` may invite `qa_lead` or `admin` (403 `forbidden` otherwise).
+- **Player Playback (`getMediaPlay` / `checkPlay`):** Pack §4.4 specifies `"player only with player_clips on and an own clip"`. Because clip-scoped object rendering does not yet exist in this build, issuing a presigned URL for the full match video is NOT a player's "own clip". **ASSUMED:** `getMediaPlay` refuses `player` role with HTTP 403 `clip_rendering_unavailable` until clip-scoped rendering is implemented.
+- **Composite `(club_id, id)` Foreign Keys Scope:** Added composite `(club_id, ...)` FKs on `media_asset`, `tagging_pass`, `tg_coverage`, `annotation`, `counting_assignment`, `adjudication`, `tg_match_status`, `match_signoff`, `event_snapshot` (via `0013_round1_db_constraints.sql`). Remaining child tables (`annotation_revision`, `qa_decision`, `tg_lineup`, `tg_timeline`, `tg_minors`, `tg_direction`, `sync_set`, `agreement_run`, `tg_assignment`, `playlist_item`, `ai_proposal`, `match_video`) already have `club_id` enforced by `0007_enforce_club_id.sql` and RLS triggers and were left without composite FKs to keep migration churn minimal.

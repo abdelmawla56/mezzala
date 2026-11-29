@@ -160,7 +160,7 @@ export function tenantFor(user: UserSession, requested?: string | null): ClubId 
 }
 
 /**
- * Validates request Origin against configured WEB_ORIGIN or Host.
+ * Validates request Origin against configured WEB_ORIGIN (scheme + host + port).
  */
 function isValidOrigin(req: Request): boolean {
   const origin = req.headers.get("origin");
@@ -170,10 +170,7 @@ function isValidOrigin(req: Request): boolean {
   try {
     const originUrl = new URL(origin);
     const allowedUrl = new URL(allowedOrigin);
-    if (originUrl.host === allowedUrl.host) return true;
-
-    const host = req.headers.get("host");
-    if (host && originUrl.host === host) return true;
+    if (originUrl.origin === allowedUrl.origin) return true;
   } catch {}
 
   return false;
@@ -217,9 +214,10 @@ export function wrapRoute(
         return apiError("invalid_origin", 403);
       }
 
-      // Content-Type enforcement
+      // Content-Type enforcement (exact media type)
       const contentType = req.headers.get("content-type") || "";
-      if (!contentType.includes("application/json")) {
+      const mediaType = contentType.split(";")[0].trim().toLowerCase();
+      if (mediaType !== "application/json") {
         return apiError("content_type_required", 415);
       }
 

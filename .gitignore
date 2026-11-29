@@ -33,3 +33,4 @@ terraform/*.tfvars
 # Logs & temp
 *.log
 *.tmp
+apps/web/.test-server.pid

@@ -444,12 +444,11 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
     const pOtherAnn = await getMedia("player", "play", { asset_id: readyAssetId, ann: otherAnnId });
     expect(pOtherAnn.status).toBe(403);
 
-    // Player with flag on WITH his own annotation -> 200 allowed
+    // Player with flag on WITH his own annotation -> 403 clip_rendering_unavailable until clip-scoped rendering exists (Round 1c)
     const pOwn = await getMedia("player", "play", { asset_id: readyAssetId, ann: ownAnnId, expires_in: 300 });
-    expect(pOwn.status).toBe(200);
+    expect(pOwn.status).toBe(403);
     const pData = await pOwn.json();
-    expect(pData.url).toBeTruthy();
-    expect(pData.expires_in).toBe(300);
+    expect(pData.error).toBe("clip_rendering_unavailable");
   });
 
   it("link and local register external_link/local_unregistered and never satisfy pass.open", async () => {

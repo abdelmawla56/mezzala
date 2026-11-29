@@ -111,7 +111,7 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
     case "adjudications": {
       const matchParam = searchParams.get("match_id") || searchParams.get("match");
       const matchId = matchParam ? Number(matchParam) : undefined;
-      result = await getQaAdjudications(club, matchId);
+      result = await getQaAdjudications(club, user.id, matchId);
       break;
     }
 

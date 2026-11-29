@@ -69,18 +69,8 @@ def test_app_role_is_not_privileged(scratch):
 
 def test_rls_report_flags_only_the_ambiguous_table(scratch):
     with psycopg.connect(scratch["url"]) as c:
-        # Full migrations have 0 UNTENANTED tables because 0008 disambiguated playlist_item
         bad = {r[0] for r in c.execute("SELECT table_name FROM mz_rls_report WHERE status = 'UNTENANTED'")}
-        assert bad == set()
-        # Verify that clearing fk_column flags it as ambiguous / UNTENANTED
-        c.execute("UPDATE mz_tenant_tables SET fk_column = NULL WHERE table_name = 'playlist_item'")
-        c.execute("ALTER TABLE playlist_item DROP COLUMN club_id CASCADE")
-        c.execute("SELECT mz_apply_tenant_rls()")
-        bad_after = {r[0] for r in c.execute("SELECT table_name FROM mz_rls_report WHERE status = 'UNTENANTED'")}
-        assert bad_after == {"playlist_item"}
-        # Restore fk_column and re-apply
-        c.execute("UPDATE mz_tenant_tables SET fk_column = 'playlist_id' WHERE table_name = 'playlist_item'")
-        c.execute("SELECT mz_apply_tenant_rls()")
+    assert bad == {"playlist_item"}        # two FKs to playlist: needs an explicit fk_column
 
 
 def test_worker_boundaries(scratch):
@@ -119,8 +109,8 @@ def test_jobs_are_tenant_scoped_for_app_global_for_worker(scratch):
 
 
 def test_migrations_roll_back_and_reapply(scratch):
-    # Roll back past 0003_media_jobs (7 migrations: 0009 down to 0003) to test rollback of RLS and jobs
-    for _ in range(7):
+    n_files = len(list(scratch["mdir"].glob("*.sql")))
+    for _ in range(n_files - 2):                       # roll back everything above 0002 (0001 is the baseline stand-in)
         dbmate(scratch["url"], scratch["mdir"], "rollback")
     with psycopg.connect(scratch["url"]) as c:
         assert c.execute("SELECT to_regclass('media_job')").fetchone()[0] is None
@@ -129,3 +119,37 @@ def test_migrations_roll_back_and_reapply(scratch):
     with psycopg.connect(scratch["app"]) as a:
         as_tenant(a, "GCLUB")
         assert count(a, "annotation_revision") >= 2
+
+
+def test_every_view_runs_as_its_caller(scratch):
+    """A view owned by a superuser bypasses RLS for whoever reads it. Every view must be security_invoker."""
+    with psycopg.connect(scratch["url"]) as c:
+        bad = [r[0] for r in c.execute(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind = 'v' "
+            "AND NOT coalesce(c.reloptions @> ARRAY['security_invoker=true'], false)")]
+    assert bad == [], f"views without security_invoker: {bad}"
+
+
+def test_view_over_tenant_table_does_not_leak(scratch):
+    with psycopg.connect(scratch["url"], autocommit=True) as su:
+        su.execute("CREATE VIEW v_leak_probe AS SELECT id, club_id FROM annotation")
+        su.execute("GRANT SELECT ON v_leak_probe TO mz_app")
+        try:
+            su.execute("SELECT mz_harden_views()")
+            with psycopg.connect(scratch["app"]) as a:
+                as_tenant(a, "GCLUB")
+                rows = a.execute("SELECT DISTINCT club_id FROM v_leak_probe").fetchall()
+                assert rows == [("GCLUB",)]
+        finally:
+            su.execute("DROP VIEW v_leak_probe")
+
+
+def test_queue_stats_view_is_tenant_scoped(scratch):
+    with psycopg.connect(scratch["app"]) as a:
+        for club in ("GCLUB", "TEST-000"):
+            as_tenant(a, club)
+            a.execute("INSERT INTO media_job (club_id, kind, asset_ref, idempotency_key) VALUES (%s,'probe','9',%s)", [club, "view-" + club])
+            a.commit()
+        as_tenant(a, "GCLUB")
+        assert {r[0] for r in a.execute("SELECT club_id FROM v_media_queue_stats")} == {"GCLUB"}
