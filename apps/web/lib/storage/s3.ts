@@ -7,6 +7,7 @@ import {
   UploadPartCommand,
   CompleteMultipartUploadCommand,
   ListPartsCommand,
+  type ListPartsCommandOutput,
   HeadObjectCommand,
   AbortMultipartUploadCommand,
   GetObjectCommand,
@@ -171,11 +172,7 @@ export async function listParts(
   let partNumberMarker: string | undefined = undefined;
 
   while (true) {
-    const res: Awaited<ReturnType<S3Client["send"]>> & {
-      Parts?: Array<{ PartNumber?: number; ETag?: string; Size?: number }>;
-      IsTruncated?: boolean;
-      NextPartNumberMarker?: number | string;
-    } = await client.send(
+    const res: ListPartsCommandOutput = await client.send(
       new ListPartsCommand({
         Bucket: bucket,
         Key: key,
