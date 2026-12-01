@@ -42,6 +42,11 @@ if (!process.env.DATABASE_URL_OWNER) {
 
 {
   const parsedOwner = new URL(process.env.DATABASE_URL_OWNER);
+  const dbName = parsedOwner.pathname.replace(/^\//, "");
+  if (dbName !== "mezzala_test") {
+    console.error(`Refusing to seed non-test database "${dbName}" (DATABASE_URL_OWNER must target mezzala_test)`);
+    process.exit(1);
+  }
   const localHosts = new Set(["localhost", "127.0.0.1", "::1", "db"]);
   if (!localHosts.has(parsedOwner.hostname) && process.env.ALLOW_NONLOCAL_SEED !== "true") {
     console.error(`Refusing to seed non-local database host: ${parsedOwner.hostname}`);

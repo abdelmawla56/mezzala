@@ -15,7 +15,7 @@ import pg from "pg";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(webDir, "../..");
-const envTestPath = path.resolve(webDir, ".env.test.local");
+const envTestPath = path.resolve(webDir, process.env.MZ_TEST_ENV_FILE || ".env.test.local");
 
 function parseEnvFile(filePath) {
   if (!existsSync(filePath)) throw new Error(`Missing ${filePath}`);
@@ -34,6 +34,10 @@ const testEnv = parseEnvFile(envTestPath);
 const ownerUrl = testEnv.DATABASE_URL_OWNER;
 if (!ownerUrl || !ownerUrl.endsWith("/mezzala_test")) {
   throw new Error(`Refusing to reset: DATABASE_URL_OWNER must target /mezzala_test (got: ${ownerUrl})`);
+}
+const effectiveS3Bucket = testEnv.S3_BUCKET ?? process.env.S3_BUCKET;
+if (effectiveS3Bucket !== "mezzala-media-test") {
+  throw new Error(`Refusing to reset: S3_BUCKET must be mezzala-media-test (got: ${effectiveS3Bucket})`);
 }
 
 // Connect to the default 'postgres' maintenance DB on the same server
