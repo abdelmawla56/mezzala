@@ -162,18 +162,36 @@ export async function completeMultipart(
 export async function listParts(
   clubId: string,
   key: string,
-  uploadId: string
+  uploadId: string,
+  s3Override?: { client: S3Client; bucket: string }
 ): Promise<Array<{ PartNumber: number; ETag: string; Size: number }>> {
   checkKey(clubId, key);
-  const { client, bucket } = getS3Client();
-  const res = await client.send(
-    new ListPartsCommand({ Bucket: bucket, Key: key, UploadId: uploadId })
-  );
-  return (res.Parts ?? []).map((p) => ({
-    PartNumber: p.PartNumber ?? 0,
-    ETag: p.ETag ?? "",
-    Size: p.Size ?? 0,
-  }));
+  const { client, bucket } = s3Override ?? getS3Client();
+  const allParts: Array<{ PartNumber: number; ETag: string; Size: number }> = [];
+  let partNumberMarker: string | undefined = undefined;
+
+  while (true) {
+    const res = await client.send(
+      new ListPartsCommand({
+        Bucket: bucket,
+        Key: key,
+        UploadId: uploadId,
+        ...(partNumberMarker !== undefined ? { PartNumberMarker: partNumberMarker } : {}),
+      })
+    );
+    for (const p of res.Parts ?? []) {
+      allParts.push({
+        PartNumber: p.PartNumber ?? 0,
+        ETag: p.ETag ?? "",
+        Size: p.Size ?? 0,
+      });
+    }
+    if (!res.IsTruncated || res.NextPartNumberMarker === undefined) {
+      break;
+    }
+    partNumberMarker = String(res.NextPartNumberMarker);
+  }
+  return allParts;
 }
 
 /** HEAD an object — returns metadata (ContentLength, ETag, LastModified, …). */

@@ -194,8 +194,19 @@ export async function ingestJobResults(
     asset.upload_state === "completed" &&
     asset.kind !== "external_link" &&
     asset.kind !== "local_unregistered" &&
-    Boolean(hashJob && hashJob.status === "succeeded" && hashJob.result?.matches_expected !== false) &&
-    Boolean(probeJob && probeJob.status === "succeeded");
+    Boolean(
+      hashJob &&
+        hashJob.status === "succeeded" &&
+        typeof hashJob.result?.sha256 === "string" &&
+        hashJob.result.sha256.length > 0 &&
+        hashJob.result?.matches_expected !== false
+    ) &&
+    Boolean(
+      probeJob &&
+        probeJob.status === "succeeded" &&
+        typeof probeJob.result?.duration_ms === "number" &&
+        probeJob.result.duration_ms > 0
+    );
 
   return { asset, jobs, derivatives, ready };
 }
@@ -720,7 +731,7 @@ export async function finishMediaUpload(
 
   return withTenant(pool, clubId, async (c) => {
     const res = await c.query(
-      `SELECT * FROM media_asset WHERE id = $1 AND club_id = $2`,
+      `SELECT * FROM media_asset WHERE id = $1 AND club_id = $2 FOR UPDATE`,
       [body.asset_id, clubId]
     );
     if (res.rows.length === 0) {
@@ -763,10 +774,18 @@ export async function finishMediaUpload(
     if (process.env.MZ_STORAGE !== "local") {
       if (body.parts && body.parts.length > 0 && asset.upload_state === "uploading" && asset.upload_part_data?.uploadId) {
         const uploadId = String(asset.upload_part_data.uploadId);
-        // Check combined size from listParts before completing
+        // Check combined size from listParts (only parts matching submitted manifest) before completing
         try {
           const uploadedParts = await listParts(clubId, asset.storage_key, uploadId);
-          const totalPartBytes = uploadedParts.reduce((acc, p) => acc + (p.Size || 0), 0);
+          const normEtag = (e: string) => e.replace(/^"|"$/g, "");
+          const uploadedByNum = new Map(uploadedParts.map((p) => [p.PartNumber, p]));
+          let totalPartBytes = 0;
+          for (const submitted of body.parts) {
+            const match = uploadedByNum.get(submitted.PartNumber);
+            if (match && normEtag(match.ETag) === normEtag(submitted.ETag)) {
+              totalPartBytes += match.Size || 0;
+            }
+          }
           if (totalPartBytes > MAX_UPLOAD_BYTES) {
             return {
               status: 400,
@@ -776,7 +795,11 @@ export async function finishMediaUpload(
           }
         } catch (err: any) {
           if (err?.name !== "NoSuchUpload" && err?.Code !== "NoSuchUpload") {
-            throw err;
+            return {
+              status: 503,
+              error: "storage_unavailable",
+              error_ar: "خدمة التخزين غير متاحة مؤقتاً، يرجى إعادة المحاولة",
+            };
           }
         }
 
@@ -784,7 +807,11 @@ export async function finishMediaUpload(
           await completeMultipart(clubId, asset.storage_key, uploadId, body.parts);
         } catch (err: any) {
           if (err?.name !== "NoSuchUpload" && err?.Code !== "NoSuchUpload") {
-            throw err;
+            return {
+              status: 503,
+              error: "storage_unavailable",
+              error_ar: "خدمة التخزين غير متاحة مؤقتاً، يرجى إعادة المحاولة",
+            };
           }
           // NoSuchUpload: fall through to head() check below
         }
@@ -811,7 +838,7 @@ export async function finishMediaUpload(
 
       if (asset.bytes !== null && headMeta.contentLength !== Number(asset.bytes)) {
         await c.query(
-          `UPDATE media_asset SET upload_state = 'failed' WHERE id = $1 AND club_id = $2`,
+          `UPDATE media_asset SET upload_state = 'failed' WHERE id = $1 AND club_id = $2 AND upload_state = 'uploading'`,
           [asset.id, clubId]
         );
         await writeAudit(c, userId, clubId, "MEDIA_SIZE_MISMATCH", "media_asset", String(asset.id), {
@@ -834,6 +861,24 @@ export async function finishMediaUpload(
       { key: asset.storage_key, expected_sha256: body.expected_sha256 },
       `finish:${assetRef}:hash`
     );
+    if (body.expected_sha256) {
+      const normExpected = body.expected_sha256.trim().toLowerCase();
+      const jobExpected =
+        typeof hashJob.payload?.expected_sha256 === "string"
+          ? hashJob.payload.expected_sha256.trim().toLowerCase()
+          : null;
+      const jobResultSha =
+        hashJob.status === "succeeded" && typeof hashJob.result?.sha256 === "string"
+          ? hashJob.result.sha256.trim().toLowerCase()
+          : null;
+      if ((jobExpected && jobExpected !== normExpected) || (jobResultSha && jobResultSha !== normExpected)) {
+        return {
+          status: 409,
+          error: "checksum_mismatch",
+          error_ar: "قيمة التحقق SHA-256 لا تطابق الطلب السابق أو نتيجة الفحص",
+        };
+      }
+    }
     const probeJob = await enqueue(
       clubId,
       "probe",
@@ -856,11 +901,18 @@ export async function finishMediaUpload(
       `finish:${assetRef}:thumbnails`
     );
 
-    if (asset.upload_state !== "completed") {
-      await c.query(
-        `UPDATE media_asset SET upload_state = 'completed' WHERE id = $1 AND club_id = $2`,
+    if (asset.upload_state === "uploading") {
+      const upd = await c.query(
+        `UPDATE media_asset SET upload_state = 'completed' WHERE id = $1 AND club_id = $2 AND upload_state = 'uploading'`,
         [asset.id, clubId]
       );
+      if (upd.rowCount === 0) {
+        return {
+          status: 409,
+          error: "upload_failed",
+          error_ar: "لا يمكن إنهاء رفع فاشل، يرجى بدء رفع جديد",
+        };
+      }
     }
 
     await writeAudit(c, userId, clubId, "MEDIA_FINISH", "media_asset", String(asset.id), {

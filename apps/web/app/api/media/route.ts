@@ -97,8 +97,14 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
       // Validate start_part / end_part: if provided they must be safe integers; nulls and non-integers must not silently coerce to valid values.
       const rawStart = body?.start_part;
       const rawEnd = body?.end_part;
-      const startPart = rawStart === undefined ? 1 : Number(rawStart);
-      const endPart = rawEnd === undefined ? startPart : Number(rawEnd);
+      if (
+        (rawStart !== undefined && typeof rawStart !== "number") ||
+        (rawEnd !== undefined && typeof rawEnd !== "number")
+      ) {
+        return apiError("invalid_part_range", 400, "نطاق الأجزاء يجب أن يكون أرقاماً");
+      }
+      const startPart = rawStart === undefined ? 1 : rawStart;
+      const endPart = rawEnd === undefined ? startPart : rawEnd;
       const rawExp = body?.expires_in;
       const expiresIn = rawExp === undefined ? MAX_PART_EXPIRES_S : Number(rawExp);
       result = await getMediaParts(club, assetId, startPart, endPart, expiresIn);
