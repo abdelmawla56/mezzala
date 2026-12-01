@@ -42,8 +42,8 @@ if (!DATABASE_URL_OWNER) {
 export const BASELINE_SEEDED_COUNTS = {
   // Config & Seeded
   mz_tenant_tables: 42,
-  mz_rls_exempt: 11,
-  schema_migrations: 13,
+  mz_rls_exempt: 12,
+  schema_migrations: 15,
   tenant: 2,
   taxonomy_version: 1,
   taxonomy_term: 17,
@@ -62,6 +62,7 @@ export const BASELINE_SEEDED_COUNTS = {
   audit_log: 0,
   counting_assignment: 0,
   event_snapshot: 0,
+  ip_rate_limit: 0,
   login_lockout: 0,
   match_signoff: 0,
   match_video: 0,
