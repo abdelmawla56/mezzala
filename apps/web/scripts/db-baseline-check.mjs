@@ -110,7 +110,8 @@ export async function getTableCounts(client) {
   `);
   const counts = {};
   for (const { table_name } of rows) {
-    const res = await client.query(`SELECT count(*) FROM "${table_name}"`);
+    const safeIdent = `"${String(table_name).replace(/"/g, '""')}"`;
+    const res = await client.query(`SELECT count(*) FROM public.${safeIdent}`);
     counts[table_name] = Number(res.rows[0].count);
   }
   return counts;
@@ -119,8 +120,8 @@ export async function getTableCounts(client) {
 export function assertNoDebris(currentCounts, allowedFixtures = {}) {
   const violations = [];
   for (const [table, actual] of Object.entries(currentCounts)) {
-    const baseline = BASELINE_SEEDED_COUNTS[table] ?? 0;
-    const allowedExtra = allowedFixtures[table] ?? 0;
+    const baseline = Object.hasOwn(BASELINE_SEEDED_COUNTS, table) ? BASELINE_SEEDED_COUNTS[table] : 0;
+    const allowedExtra = Object.hasOwn(allowedFixtures, table) ? allowedFixtures[table] : 0;
     const maxAllowed = baseline + allowedExtra;
     if (actual > maxAllowed) {
       violations.push(
@@ -146,7 +147,11 @@ async function run() {
 
     const mismatches = [];
     for (const [table, expected] of Object.entries(BASELINE_SEEDED_COUNTS)) {
-      const actual = counts[table] ?? 0;
+      if (!Object.hasOwn(counts, table)) {
+        mismatches.push(`Missing expected table: ${table}`);
+        continue;
+      }
+      const actual = counts[table];
       if (actual !== expected) {
         mismatches.push(`${table}: actual=${actual}, expected=${expected}`);
       }
@@ -154,7 +159,7 @@ async function run() {
 
     // Verify no untracked extra tables exist
     for (const table of Object.keys(counts)) {
-      if (BASELINE_SEEDED_COUNTS[table] === undefined) {
+      if (!Object.hasOwn(BASELINE_SEEDED_COUNTS, table)) {
         mismatches.push(`Untracked table: ${table} (count: ${counts[table]})`);
       }
     }

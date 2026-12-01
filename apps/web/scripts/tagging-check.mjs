@@ -80,6 +80,7 @@ async function run() {
   let countsBefore;
   let maxAuditId;
   let initialTokens = [];
+  let sessionSnapshotOk = false;
 
   try {
     // 0. Record pre-run table counts and tracking IDs
@@ -89,6 +90,7 @@ async function run() {
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
     initialTokens = sessRes.rows.map((r) => r.token_hash);
+    sessionSnapshotOk = true;
     console.log(`   [INFO] Pre-test table row counts recorded across ${Object.keys(countsBefore).length} tables`);
 
     // 1. Anonymous GET -> 401
@@ -346,10 +348,12 @@ async function run() {
       if (maxAuditId !== undefined) {
         await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
       }
-      if (initialTokens.length > 0) {
-        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
-      } else {
-        await ownerClient.query("DELETE FROM sessions");
+      if (sessionSnapshotOk) {
+        if (initialTokens.length > 0) {
+          await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+        } else {
+          await ownerClient.query("DELETE FROM sessions");
+        }
       }
       await ownerClient.query("SET session_replication_role = DEFAULT;");
     } catch (cleanupErr) {

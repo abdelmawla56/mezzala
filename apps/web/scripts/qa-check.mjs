@@ -110,6 +110,8 @@ async function run() {
   let countsBefore;
   let maxAuditId;
   let initialTokens = [];
+  let cleanupArmed = false;
+  let createdRunId = null;
 
   try {
     // 0. Pre-check: Verify clean baseline and record counts
@@ -120,6 +122,7 @@ async function run() {
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
     initialTokens = sessRes.rows.map((r) => r.token_hash);
+    cleanupArmed = true;
     console.log(`   [INFO] Pre-test table row counts recorded across ${Object.keys(countsBefore).length} tables`);
 
     // 1. Anonymous access -> 401
@@ -200,6 +203,7 @@ async function run() {
        VALUES ('GCLUB', $1, 'mz-metrics-ts@0.1', 'done') RETURNING id`,
       [matchId]
     );
+    createdRunId = runRes.rows[0].id;
     const runId = runRes.rows[0].id;
     await ownerClient.query("SET session_replication_role = DEFAULT;");
 
@@ -281,6 +285,9 @@ async function run() {
         throw new Error(`Blind pass holder saw item from pass ${item.pass_id}, expected only ${pass2Id}`);
       }
     }
+    if (!allQueueItems.some((item) => item.annotation_id === ann2Id)) {
+      throw new Error(`Expected blind pass holder queue to contain ann2Id=${ann2Id}`);
+    }
     console.log(`   [PASS] Blind pass holder queue strictly filtered (found ${allQueueItems.length} items, all from blind pass)`);
 
     // Blind pass holder accessing item from primary pass -> 403
@@ -338,36 +345,39 @@ async function run() {
   } finally {
     console.log("\n-> Cleaning up fixtures and asserting database row count invariance...");
     try {
-      await ownerClient.query("SET session_replication_role = replica;");
-      await ownerClient.query("DELETE FROM annotation_revision WHERE annotation_id IN (SELECT id FROM annotation WHERE client_op_id LIKE 'QA_OP_%')");
-      await ownerClient.query("DELETE FROM annotation WHERE client_op_id LIKE 'QA_OP_%'");
-      await ownerClient.query("DELETE FROM tagging_pass WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'QA_%')");
-      await ownerClient.query("DELETE FROM analysis_run WHERE engine_version = 'mz-metrics-ts@0.1'");
-      await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'QA_%'");
-      await ownerClient.query("DELETE FROM tg_team WHERE code LIKE 'QA_%'");
+      if (cleanupArmed) {
+        try {
+          await ownerClient.query("SET session_replication_role = replica;");
+          await ownerClient.query("DELETE FROM annotation_revision WHERE annotation_id IN (SELECT id FROM annotation WHERE client_op_id LIKE 'QA_OP_%')");
+          await ownerClient.query("DELETE FROM annotation WHERE client_op_id LIKE 'QA_OP_%'");
+          await ownerClient.query("DELETE FROM tagging_pass WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'QA_%')");
+          if (createdRunId) {
+            await ownerClient.query("DELETE FROM analysis_run WHERE id = $1", [createdRunId]);
+          }
+          await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'QA_%'");
+          await ownerClient.query("DELETE FROM tg_team WHERE code LIKE 'QA_%'");
 
-      if (maxAuditId !== undefined) {
-        await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+          if (maxAuditId !== undefined) {
+            await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+          }
+          if (initialTokens.length > 0) {
+            await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+          } else {
+            await ownerClient.query("DELETE FROM sessions");
+          }
+          await ownerClient.query("SET session_replication_role = DEFAULT;");
+        } catch (cleanupErr) {
+          console.error("Cleanup error:", cleanupErr.message);
+        }
+
+        const countsAfter = await getTableCounts(ownerClient);
+        assertCountsMatch(countsBefore, countsAfter);
+        console.log(`   [PASS] Pre-run and post-cleanup table counts are IDENTICAL across all ${Object.keys(countsBefore).length} tables`);
       }
-      if (initialTokens.length > 0) {
-        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
-      } else {
-        await ownerClient.query("DELETE FROM sessions");
-      }
-      await ownerClient.query("DELETE FROM login_lockout");
-      await ownerClient.query("SET session_replication_role = DEFAULT;");
-    } catch (cleanupErr) {
-      console.error("Cleanup error:", cleanupErr.message);
+    } finally {
+      ownerClient.release();
+      await ownerPool.end();
     }
-
-    const countsAfter = await getTableCounts(ownerClient);
-    ownerClient.release();
-
-    if (countsBefore) {
-      assertCountsMatch(countsBefore, countsAfter);
-      console.log(`   [PASS] Pre-run and post-cleanup table counts are IDENTICAL across all ${Object.keys(countsBefore).length} tables`);
-    }
-    await ownerPool.end();
   }
 }
 

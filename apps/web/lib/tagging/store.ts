@@ -1422,17 +1422,17 @@ export async function annotate(
       };
     }
 
-    if (pass.status !== "open") {
-      return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق أو تم تسليمه" };
-    }
-
-    // 3. Match not signed
+    // 3. Match not signed (checked before pass status: a signed match blocks annotation regardless)
     const signCheck = await c.query(
       "SELECT 1 FROM match_signoff WHERE match_id = $1 AND club_id = $2 AND action = 'sign'",
       [pass.match_id, clubId]
     );
     if (signCheck.rows.length > 0) {
       return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
+    }
+
+    if (pass.status !== "open") {
+      return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق أو تم تسليمه" };
     }
 
     // 4. checkContent validations:

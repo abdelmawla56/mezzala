@@ -1,22 +1,8 @@
 // apps/web/tests/taxonomy.test.ts
 import { describe, it, expect } from "vitest";
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import pg from "pg";
-
-const envPath = path.resolve(__dirname, "../.env.local");
-if (existsSync(envPath)) {
-  const lines = readFileSync(envPath, "utf8").split("\n");
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq < 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim();
-    if (!process.env[key]) process.env[key] = val;
-  }
-}
 
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL_OWNER,
@@ -52,39 +38,38 @@ describe("Taxonomy Specification Compliance (Pack §3.2-3.4)", () => {
       expect(row.kind).toBe(expected.kind);
 
       const dbFields = typeof row.fields === "string" ? JSON.parse(row.fields) : row.fields;
-
-      // Location must match exactly
-      expect(dbFields.location).toBe(expected.location);
-
-      // Required fields must match exactly
-      expect(dbFields.required).toEqual(expected.required);
-
-      // Optional fields must match exactly
-      expect(dbFields.optional).toEqual(expected.optional);
-
-      // Rules must match
-      expect(dbFields.rules || []).toEqual(expected.rules || []);
+      const { kind: _kind, ...expectedFields } = expected;
+      expect(dbFields).toEqual(expectedFields);
     }
   });
 
   it("verifies canonical 17 term codes (14 event terms + 3 interval terms)", () => {
     const terms = taxonomyJson.terms;
-    const events = Object.entries(terms).filter(([_, s]: any) => s.kind === "event");
-    const intervals = Object.entries(terms).filter(([_, s]: any) => s.kind === "interval");
+    const eventCodes = Object.entries(terms)
+      .filter(([_, s]: any) => s.kind === "event")
+      .map(([c]) => c)
+      .sort();
+    const intervalCodes = Object.entries(terms)
+      .filter(([_, s]: any) => s.kind === "interval")
+      .map(([c]) => c)
+      .sort();
 
-    expect(events.length).toBe(14);
-    expect(intervals.length).toBe(3);
-
-    // Explicit check for canonical codes requested by pack
-    expect(terms["gk_action"]).toBeDefined();
-    expect(terms["save"]).toBeUndefined();
-
-    expect(terms["pressure"]).toBeDefined();
-    expect(terms["team_press"]).toBeDefined();
-    expect(terms["phase"]).toBeDefined();
-
-    expect(terms["possession"]).toBeUndefined();
-    expect(terms["out_of_play"]).toBeUndefined();
-    expect(terms["stoppage"]).toBeUndefined();
+    expect(eventCodes).toEqual([
+      "aerial_duel",
+      "block",
+      "carry",
+      "clearance",
+      "foul",
+      "gk_action",
+      "interception",
+      "miscontrol",
+      "own_goal",
+      "pass",
+      "recovery",
+      "shot",
+      "tackle",
+      "take_on",
+    ]);
+    expect(intervalCodes).toEqual(["phase", "pressure", "team_press"]);
   });
 });

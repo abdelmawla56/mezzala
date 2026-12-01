@@ -20,7 +20,7 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { randomBytes, createHash } from "node:crypto";
 import pg from "pg";
-import { DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
 import pool from "../lib/db.ts";
 import { withTenant } from "../lib/db/with-tenant.ts";
 import { GET as MEDIA_GET, POST as MEDIA_POST } from "../app/api/media/route.ts";
@@ -32,7 +32,9 @@ import { getS3Client } from "../lib/storage/s3.ts";
 describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
   const roleTokens: Record<string, string> = {};
   const userIds: Record<string, number> = {};
+  const createdSessionHashes: string[] = [];
   const s3KeysToDelete: string[] = [];
+  const startedUploads: Array<{ key: string; uploadId: string; finished: boolean }> = [];
 
   let gclubMatchId: number;
   let test000MatchId: number;
@@ -59,6 +61,7 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
            VALUES ($1, $2, NOW() + interval '7 days')`,
           [tokenHash, res.rows[0].id]
         );
+        createdSessionHashes.push(tokenHash);
         roleTokens[role] = rawToken;
       }
     }
@@ -114,32 +117,43 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
   });
 
   afterAll(async () => {
-    if (s3KeysToDelete.length > 0 && process.env.MZ_STORAGE !== "local") {
+    if (process.env.MZ_STORAGE !== "local") {
       const { client, bucket } = getS3Client();
+      for (const u of startedUploads) {
+        if (!u.finished && u.uploadId) {
+          await client
+            .send(new AbortMultipartUploadCommand({ Bucket: bucket, Key: u.key, UploadId: u.uploadId }))
+            .catch(() => {});
+        }
+      }
       for (const Key of s3KeysToDelete) {
         await client.send(new DeleteObjectCommand({ Bucket: bucket, Key })).catch(() => {});
       }
     }
 
+    const matchIds = [gclubMatchId, test000MatchId].filter((id) => Number.isFinite(id));
     if (process.env.DATABASE_URL_OWNER) {
       const owner = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 1 });
       try {
         await owner.query("SET session_replication_role = replica;");
-        await owner.query("DELETE FROM annotation_revision");
-        await owner.query("DELETE FROM annotation");
-        await owner.query("DELETE FROM tagging_pass");
-        await owner.query("DELETE FROM media_derivative");
-        await owner.query("DELETE FROM media_job");
-        await owner.query("DELETE FROM media_asset");
-        await owner.query("DELETE FROM rights_record");
-        await owner.query("DELETE FROM tenant_flag");
-        await owner.query("DELETE FROM tg_lineup");
-        await owner.query("DELETE FROM tg_minors");
-        await owner.query("DELETE FROM sync_anchor");
-        await owner.query("DELETE FROM sync_set");
-        await owner.query("DELETE FROM tg_match");
-        await owner.query("DELETE FROM audit_log");
-        await owner.query("DELETE FROM sessions");
+        if (matchIds.length > 0) {
+          await owner.query("DELETE FROM annotation_revision WHERE annotation_id IN (SELECT id FROM annotation WHERE match_id = ANY($1::int[]))", [matchIds]);
+          await owner.query("DELETE FROM annotation WHERE match_id = ANY($1::int[])", [matchIds]);
+          await owner.query("DELETE FROM tagging_pass WHERE match_id = ANY($1::int[])", [matchIds]);
+          await owner.query("DELETE FROM media_derivative WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id = ANY($1::int[]))", [matchIds]);
+          await owner.query("DELETE FROM media_job WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id = ANY($1::int[]))", [matchIds]);
+          await owner.query("DELETE FROM media_asset WHERE match_id = ANY($1::int[])", [matchIds]);
+          await owner.query("DELETE FROM rights_record WHERE match_id = ANY($1::int[])", [matchIds]);
+          await owner.query("DELETE FROM tg_lineup WHERE match_id = ANY($1::int[])", [matchIds]);
+          await owner.query("DELETE FROM tg_minors WHERE match_id = ANY($1::int[])", [matchIds]);
+          await owner.query("DELETE FROM sync_anchor WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id = ANY($1::int[]))", [matchIds]);
+          await owner.query("DELETE FROM sync_set WHERE match_id = ANY($1::int[])", [matchIds]);
+          await owner.query("DELETE FROM tg_match WHERE id = ANY($1::int[])", [matchIds]);
+        }
+        await owner.query("DELETE FROM tenant_flag WHERE club_id = 'GCLUB' AND flag = 'player_clips'");
+        if (createdSessionHashes.length > 0) {
+          await owner.query("DELETE FROM sessions WHERE token_hash = ANY($1::text[])", [createdSessionHashes]);
+        }
         await owner.query("SET session_replication_role = DEFAULT;");
       } finally {
         await owner.end().catch(() => {});

@@ -123,6 +123,7 @@ describe("Phase 4b-2: /api/qa POST Role Matrix & Ops", () => {
   let subPassAId: number;
   let subPassBId: number;
   let modelPassId: number;
+  let annA1Id: number;
   let revA1Id: number;
   let revA2Id: number;
   let test000MatchId: number;
@@ -249,6 +250,7 @@ describe("Phase 4b-2: /api/qa POST Role Matrix & Ops", () => {
          RETURNING id`,
         [a1.rows[0].id, userIds.annotator]
       );
+      annA1Id = a1.rows[0].id;
       revA1Id = r1.rows[0].id;
 
       const a2 = await c.query(
@@ -359,7 +361,7 @@ describe("Phase 4b-2: /api/qa POST Role Matrix & Ops", () => {
       for (const role of ROLES) {
         const res = await callPost(role, op, {});
         if (allowed.includes(role)) {
-          expect(res.status).not.toBe(403);
+          expect(res.status).toBe(400);
         } else {
           expect(res.status).toBe(403);
         }
@@ -526,18 +528,23 @@ describe("Phase 4b-2: /api/qa POST Role Matrix & Ops", () => {
         client_op_id: "signed-refuse-1",
       }),
     });
-    expect((await TAGGING_POST(annReq)).status).toBe(400);
+    const annRes = await TAGGING_POST(annReq);
+    expect(annRes.status).toBe(400);
+    expect((await annRes.json()).error).toBe("match_signed");
 
     const revReq = new Request("http://localhost/api/tagging?op=revise", {
       method: "POST",
       headers: { "Content-Type": "application/json", Cookie: `mz_session=${roleTokens.annotator}` },
       body: JSON.stringify({
-        annotation_id: 1,
+        annotation_id: annA1Id,
+        expected_rev: 1,
         video_ms: 3100,
         reason: "try after sign",
       }),
     });
-    expect((await TAGGING_POST(revReq)).status).toBe(400);
+    const revRes = await TAGGING_POST(revReq);
+    expect(revRes.status).toBe(400);
+    expect((await revRes.json()).error).toBe("match_signed");
 
     // 6. reopen without reason -> 400 reason_required; with reason -> 200
     expect((await callPost("qa_lead", "reopen", { match_id: matchId })).status).toBe(400);

@@ -114,6 +114,7 @@ async function run() {
   let countsBefore;
   let maxAuditId;
   let initialTokens = [];
+  let sessionSnapshotOk = false;
 
   try {
     // 0. Pre-run table counts and tracking IDs
@@ -123,6 +124,7 @@ async function run() {
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
     initialTokens = sessRes.rows.map((r) => r.token_hash);
+    sessionSnapshotOk = true;
     console.log(`   [INFO] Pre-test table row counts recorded across ${Object.keys(countsBefore).length} tables`);
 
     // Ensure taxonomy is frozen
@@ -384,10 +386,10 @@ async function run() {
     await ownerClient.query("DELETE FROM match_signoff WHERE match_id = $1", [precMatchId]);
     await ownerClient.query("SET session_replication_role = DEFAULT;");
 
-    // 3.3 taxonomy_not_frozen refusal
-    await ownerClient.query("UPDATE taxonomy_version SET status = 'draft'");
+    // 3.3 taxonomy_not_frozen refusal (target version id=1 only)
+    await ownerClient.query("UPDATE taxonomy_version SET status = 'draft' WHERE id = 1");
     const precTax = await postOp(qaLeadCookie, "pass.open", { match_id: precMatchId, purpose: "primary" });
-    await ownerClient.query("UPDATE taxonomy_version SET status = 'frozen'");
+    await ownerClient.query("UPDATE taxonomy_version SET status = 'frozen' WHERE id = 1");
     if (precTax.status !== 400 || precTax.data.error !== "taxonomy_not_frozen") {
       throw new Error(`precTax expected 400 taxonomy_not_frozen, got ${JSON.stringify(precTax)}`);
     }
@@ -699,21 +701,23 @@ async function run() {
           SELECT id FROM tg_match WHERE code LIKE 'FLOW_%'
         )
       `);
+      await ownerClient.query("DELETE FROM tg_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_%')");
       await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'FLOW_%'");
       await ownerClient.query("DELETE FROM tg_team WHERE name LIKE 'FLOW_%'");
       await ownerClient.query("DELETE FROM tag_template_version WHERE tag_template_id IN (SELECT id FROM tag_template WHERE name LIKE 'FLOW_%')");
       await ownerClient.query("DELETE FROM tag_template WHERE name LIKE 'FLOW_%'");
       await ownerClient.query("DELETE FROM tg_invite WHERE email LIKE 'flow_%'");
-      await ownerClient.query("DELETE FROM tg_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'FLOW_%')");
       await ownerClient.query("DELETE FROM tagger_profile WHERE user_id = 3");
 
       if (maxAuditId !== undefined) {
         await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
       }
-      if (initialTokens.length > 0) {
-        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
-      } else {
-        await ownerClient.query("DELETE FROM sessions");
+      if (sessionSnapshotOk) {
+        if (initialTokens.length > 0) {
+          await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+        } else {
+          await ownerClient.query("DELETE FROM sessions");
+        }
       }
 
       await ownerClient.query("UPDATE taxonomy_version SET status = 'frozen' WHERE id = 1");

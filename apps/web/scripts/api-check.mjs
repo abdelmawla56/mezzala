@@ -34,7 +34,7 @@ function loadEnv(filePath) {
 }
 
 loadEnv(envPath);
-const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3600";
+const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3601";
 const ownerPool = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 2 });
 
 function assertCountsMatch(before, after) {
@@ -56,6 +56,7 @@ async function run() {
   let countsBefore;
   let maxAuditId;
   let initialTokens = [];
+  let cleanupArmed = false;
 
   try {
     countsBefore = await getTableCounts(ownerClient);
@@ -65,6 +66,7 @@ async function run() {
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
     initialTokens = sessRes.rows.map((r) => r.token_hash);
+    cleanupArmed = true;
 
     // 1. Sign in as admin
     const loginRes = await fetch(`${BASE_URL}/api/auth/login`, {
@@ -102,28 +104,30 @@ async function run() {
     console.log("ALL api-check.mjs CHECKS PASSED!");
   } finally {
     try {
-      await ownerClient.query("SET session_replication_role = replica;");
-      if (maxAuditId !== undefined) {
-        await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
-      }
-      if (initialTokens.length > 0) {
-        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
-      } else {
-        await ownerClient.query("DELETE FROM sessions");
-      }
-      await ownerClient.query("DELETE FROM login_lockout");
-      await ownerClient.query("SET session_replication_role = DEFAULT;");
-    } catch (e) {
-      console.error("Cleanup error:", e.message);
-    }
+      if (cleanupArmed) {
+        try {
+          await ownerClient.query("SET session_replication_role = replica;");
+          if (maxAuditId !== undefined) {
+            await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+          }
+          if (initialTokens.length > 0) {
+            await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+          } else {
+            await ownerClient.query("DELETE FROM sessions");
+          }
+          await ownerClient.query("SET session_replication_role = DEFAULT;");
+        } catch (e) {
+          console.error("Cleanup error:", e.message);
+        }
 
-    const countsAfter = await getTableCounts(ownerClient);
-    ownerClient.release();
-    if (countsBefore) {
-      assertCountsMatch(countsBefore, countsAfter);
-      console.log(`   [PASS] Table row counts before and after are identical across all ${Object.keys(countsBefore).length} tables`);
+        const countsAfter = await getTableCounts(ownerClient);
+        assertCountsMatch(countsBefore, countsAfter);
+        console.log(`   [PASS] Table row counts before and after are identical across all ${Object.keys(countsBefore).length} tables`);
+      }
+    } finally {
+      ownerClient.release();
+      await ownerPool.end();
     }
-    await ownerPool.end();
   }
 }
 

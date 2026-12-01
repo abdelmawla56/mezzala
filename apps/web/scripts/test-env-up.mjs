@@ -15,9 +15,15 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webDir = path.resolve(__dirname, "..");
+const repoRoot = path.resolve(webDir, "../..");
 const pidFile = path.resolve(webDir, ".test-server.pid");
 const logFile = path.resolve(webDir, ".test-server.log");
-const composeFile = "/mnt/c/Users/YOUSSEF/Desktop/clip/mezzala/infra/docker-compose.yml";
+const rawCompose = path.resolve(repoRoot, "infra/docker-compose.yml");
+const isWin = process.platform === "win32";
+const composeFile = isWin
+  ? rawCompose.replace(/^([A-Za-z]):/, (_, d) => `/mnt/${d.toLowerCase()}`).replace(/\\/g, "/")
+  : rawCompose;
+const dockerCmd = isWin ? "wsl docker" : "docker";
 
 function killIfRunning() {
   if (!existsSync(pidFile)) return;
@@ -39,14 +45,14 @@ async function run() {
   killIfRunning();
 
   console.log("1. Starting Docker db & minio...");
-  execSync(`wsl docker compose -f "${composeFile}" up -d db minio`, { stdio: "inherit" });
+  execSync(`${dockerCmd} compose -f "${composeFile}" up -d db minio`, { stdio: "inherit" });
 
   console.log("2. Running db:test:reset...");
   execSync(`node scripts/db-test-reset.mjs`, { stdio: "inherit", cwd: webDir });
 
   console.log("3. Starting worker-test (--profile test)...");
-  try { execSync(`wsl docker rm -f mezzala-worker-test`, { stdio: "ignore" }); } catch {}
-  execSync(`wsl docker compose -f "${composeFile}" --profile test up -d worker-test`, { stdio: "inherit" });
+  try { execSync(`${dockerCmd} rm -f mezzala-worker-test`, { stdio: "ignore" }); } catch {}
+  execSync(`${dockerCmd} compose -f "${composeFile}" --profile test up -d worker-test`, { stdio: "inherit" });
 
   console.log("4. Clearing stale .next and launching dev:test on port 3601...");
   rmSync(path.resolve(webDir, ".next"), { recursive: true, force: true });

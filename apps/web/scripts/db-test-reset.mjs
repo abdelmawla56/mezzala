@@ -59,10 +59,15 @@ async function run() {
 
   console.log("2. Applying migrations to mezzala_test via dbmate...");
   const pgPass = new URL(ownerUrl).password;
-  const composeFile = "/mnt/c/Users/YOUSSEF/Desktop/clip/mezzala/infra/docker-compose.yml";
+  const rawCompose = path.resolve(repoRoot, "infra/docker-compose.yml");
+  const isWin = process.platform === "win32";
+  const composeFile = isWin
+    ? rawCompose.replace(/^([A-Za-z]):/, (_, d) => `/mnt/${d.toLowerCase()}`).replace(/\\/g, "/")
+    : rawCompose;
+  const dockerCmd = isWin ? "wsl docker" : "docker";
   const dbmateUrl = `postgres://mezzala:${pgPass}@db:5432/mezzala_test?sslmode=disable`;
   execSync(
-    `wsl docker compose -f "${composeFile}" run --rm -e DATABASE_URL="${dbmateUrl}" migrate up`,
+    `${dockerCmd} compose -f "${composeFile}" run --rm -e DATABASE_URL="${dbmateUrl}" migrate up`,
     { stdio: "inherit", cwd: repoRoot }
   );
 

@@ -62,25 +62,10 @@ const ownerPool = new pg.Pool({ connectionString: DATABASE_URL_OWNER, max: 3 });
 import { withTenant, tenantFor } from "../lib/db/with-tenant.ts";
 import { assertRuntimeRole, resetRoleGuardForTesting } from "../lib/db.ts";
 import { DUMMY_HASH } from "../lib/auth.ts";
-import { assertNoDebris } from "./db-baseline-check.mjs";
+import { assertNoDebris, getTableCounts } from "./db-baseline-check.mjs";
 
-const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3600";
+const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3601";
 const STATED_MIN_DUAL_TABLES = 25;
-
-async function getTableCounts(client) {
-  const { rows } = await client.query(`
-    SELECT table_name
-    FROM information_schema.tables
-    WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
-    ORDER BY table_name;
-  `);
-  const counts = {};
-  for (const { table_name } of rows) {
-    const res = await client.query(`SELECT count(*) FROM "${table_name}"`);
-    counts[table_name] = Number(res.rows[0].count);
-  }
-  return counts;
-}
 
 function assertCountsMatch(before, after) {
   const diffs = [];
@@ -129,7 +114,7 @@ async function checkHttpAnonymous() {
         } else if (!data.error || !data.error_ar) {
           console.error(`   [FAIL] ${method} ${routePath} missing bilingual error payload:`, data);
           passed = false;
-        } else if (!cacheControl.includes("no-store")) {
+        } else if (!cacheControl.includes("no-store") || !cacheControl.includes("private")) {
           console.error(`   [FAIL] ${method} ${routePath} missing Cache-Control: private, no-store (${cacheControl})`);
           passed = false;
         } else {
@@ -200,7 +185,7 @@ async function checkTimingEqualization() {
   // Deterministic verification:
   // Both paths execute bcrypt.compare with cost 10 and record failed attempts into login_lockout
   const dummyRounds = parseInt(DUMMY_HASH.split("$")[2], 10);
-  const userRow = await appPool.query("SELECT password_hash FROM users LIMIT 1");
+  const userRow = await appPool.query("SELECT password_hash FROM users WHERE email = 'coach@mezzala.test'");
   const realRounds = parseInt(userRow.rows[0].password_hash.split("$")[2], 10);
 
   if (dummyRounds !== 10 || realRounds !== 10) {
@@ -668,7 +653,7 @@ async function checkFailClosedDirectQuery() {
   let passed = true;
 
   try {
-    const testTables = ["tg_match", "annotation", "annotation_revision", "audit_log", "media_asset", "squad_member"];
+    const testTables = ["tg_match", "annotation", "annotation_revision", "audit_log", "media_asset", "squad_member", "qa_tolerance"];
     for (const t of testTables) {
       const res = await client.query(`SELECT count(*) FROM ${t}`);
       const count = Number(res.rows[0].count);
@@ -696,8 +681,12 @@ async function checkRoleGuard() {
   try {
     await assertRuntimeRole(ownerClient);
   } catch (err) {
-    rejected = true;
-    console.log(`   [PASS] Owner role correctly rejected: ${err.message}`);
+    if (/runtime|superuser|mz_app|role/i.test(err.message)) {
+      rejected = true;
+      console.log(`   [PASS] Owner role correctly rejected: ${err.message}`);
+    } else {
+      throw err;
+    }
   } finally {
     ownerClient.release();
   }
@@ -705,6 +694,15 @@ async function checkRoleGuard() {
   if (!rejected) {
     console.error("   [FAIL] assertRuntimeRole allowed owner/superuser connection!");
     return false;
+  }
+
+  const appClient = await appPool.connect();
+  try {
+    resetRoleGuardForTesting();
+    await assertRuntimeRole(appClient);
+    console.log("   [PASS] Runtime role connection accepted by assertRuntimeRole");
+  } finally {
+    appClient.release();
   }
   return true;
 }
@@ -740,8 +738,12 @@ async function checkAuditLogIsolation() {
       await c.query("INSERT INTO audit_log (club_id, action, entity, entity_id) VALUES ('GCLUB', 'FORGED', 'match', '1')");
     });
   } catch (err) {
-    insertRefused = true;
-    console.log(`   [PASS] Cross-tenant audit INSERT refused: ${err.message}`);
+    if (err?.code === "42501") {
+      insertRefused = true;
+      console.log(`   [PASS] Cross-tenant audit INSERT refused: ${err.message}`);
+    } else {
+      throw err;
+    }
   }
 
   if (!insertRefused) {
@@ -761,6 +763,7 @@ async function run() {
   let countsBefore;
   let maxAuditId;
   let initialTokens = [];
+  let cleanupArmed = false;
   const t0 = performance.now();
   const results = [];
 
@@ -771,6 +774,7 @@ async function run() {
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
     initialTokens = sessRes.rows.map((r) => r.token_hash);
+    cleanupArmed = true;
     console.log(`Pre-test table row counts recorded across ${Object.keys(countsBefore).length} tables`);
 
     results.push(await checkHttpAnonymous());
@@ -799,76 +803,79 @@ async function run() {
   } finally {
     console.log("\n-> Cleaning up test fixtures and verifying database row count invariance...");
     try {
-      await ownerClient.query("SET session_replication_role = replica;");
-      await ownerClient.query("DELETE FROM media_derivative WHERE storage_key LIKE '%/thumb_%'");
-      await ownerClient.query("DELETE FROM media_job WHERE kind = 'probe'");
-      await ownerClient.query("DELETE FROM media_exclusion WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
-      await ownerClient.query("DELETE FROM media_gap WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
-      await ownerClient.query("DELETE FROM sync_anchor WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
-      await ownerClient.query("DELETE FROM analysis_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM event_snapshot WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tg_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM model_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM match_signoff WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM counting_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM agreement_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM adjudication WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tg_coverage WHERE pass_id IN (SELECT id FROM tagging_pass WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
-      await ownerClient.query("DELETE FROM qa_decision WHERE annotation_id IN (SELECT id FROM annotation WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
-      await ownerClient.query("DELETE FROM annotation_revision WHERE annotation_id IN (SELECT id FROM annotation WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
-      await ownerClient.query("DELETE FROM annotation WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM media_derivative WHERE job_id IN (SELECT id FROM media_job WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')))");
-      await ownerClient.query("DELETE FROM media_job WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
-      await ownerClient.query("DELETE FROM media_asset WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tg_direction WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tg_timeline WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tg_minors WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tg_lineup WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tg_match_status WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM tagging_pass WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
-      await ownerClient.query("DELETE FROM qa_pending_signature WHERE kind = 'model_gate' AND signer_id = 1");
-      await ownerClient.query("DELETE FROM playlist_comment WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
-      await ownerClient.query("DELETE FROM playlist_share WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
-      await ownerClient.query("DELETE FROM playlist_item WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
-      await ownerClient.query("DELETE FROM playlist WHERE name = 'Highlights'");
-      await ownerClient.query("DELETE FROM qa_tolerance WHERE time_ms = 1500 AND dist_m = 3.0");
-      await ownerClient.query("DELETE FROM qa_sample_policy WHERE rate = 0.20 AND signer_a = 1 AND signer_b = 2");
-      await ownerClient.query("DELETE FROM ai_model_threshold WHERE threshold = 0.85 AND signer_a = 1 AND signer_b = 2");
-      await ownerClient.query("DELETE FROM ai_model_gate WHERE signer_a = 1 AND signer_b = 2");
-      await ownerClient.query("DELETE FROM ai_model WHERE name LIKE 'Detector_%'");
-      await ownerClient.query("DELETE FROM tag_template_version WHERE tag_template_id IN (SELECT id FROM tag_template WHERE name = 'Standard')");
-      await ownerClient.query("DELETE FROM tag_template WHERE name = 'Standard'");
-      await ownerClient.query("DELETE FROM rights_record WHERE purpose = 'performance_analysis' AND match_id IS NULL");
-      await ownerClient.query("DELETE FROM tenant_flag WHERE flag = 'player_clips'");
-      await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'");
-      await ownerClient.query("DELETE FROM tg_team WHERE code LIKE 'TEAM_LEAK_%'");
-      await ownerClient.query("DELETE FROM squad_member WHERE code LIKE 'P99_%'");
-      await ownerClient.query("DELETE FROM tg_invite WHERE email LIKE 'invite_%'");
-      await ownerClient.query("DELETE FROM login_lockout");
-      if (maxAuditId !== undefined) {
-        await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+      if (cleanupArmed) {
+        await ownerClient.query("BEGIN");
+        try {
+          await ownerClient.query("SET LOCAL session_replication_role = replica;");
+          await ownerClient.query("DELETE FROM media_derivative WHERE storage_key LIKE '%/thumb_%'");
+          await ownerClient.query("DELETE FROM media_job WHERE kind = 'probe'");
+          await ownerClient.query("DELETE FROM media_exclusion WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
+          await ownerClient.query("DELETE FROM media_gap WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
+          await ownerClient.query("DELETE FROM sync_anchor WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
+          await ownerClient.query("DELETE FROM analysis_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM event_snapshot WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tg_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM model_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM match_signoff WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM counting_assignment WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM agreement_run WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM adjudication WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tg_coverage WHERE pass_id IN (SELECT id FROM tagging_pass WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
+          await ownerClient.query("DELETE FROM qa_decision WHERE annotation_id IN (SELECT id FROM annotation WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
+          await ownerClient.query("DELETE FROM annotation_revision WHERE annotation_id IN (SELECT id FROM annotation WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
+          await ownerClient.query("DELETE FROM annotation WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM media_derivative WHERE job_id IN (SELECT id FROM media_job WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')))");
+          await ownerClient.query("DELETE FROM media_job WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'))");
+          await ownerClient.query("DELETE FROM media_asset WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM sync_set WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tg_direction WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tg_timeline WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tg_minors WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tg_lineup WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tg_match_status WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM tagging_pass WHERE match_id IN (SELECT id FROM tg_match WHERE code LIKE 'LEAK_CHECK_%')");
+          await ownerClient.query("DELETE FROM qa_pending_signature WHERE kind = 'model_gate' AND signer_id = 1");
+          await ownerClient.query("DELETE FROM playlist_comment WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
+          await ownerClient.query("DELETE FROM playlist_share WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
+          await ownerClient.query("DELETE FROM playlist_item WHERE playlist_id IN (SELECT id FROM playlist WHERE name = 'Highlights')");
+          await ownerClient.query("DELETE FROM playlist WHERE name = 'Highlights'");
+          await ownerClient.query("DELETE FROM qa_tolerance WHERE time_ms = 1500 AND dist_m = 3.0");
+          await ownerClient.query("DELETE FROM qa_sample_policy WHERE rate = 0.20 AND signer_a = 1 AND signer_b = 2");
+          await ownerClient.query("DELETE FROM ai_model_threshold WHERE threshold = 0.85 AND signer_a = 1 AND signer_b = 2");
+          await ownerClient.query("DELETE FROM ai_model_gate WHERE signer_a = 1 AND signer_b = 2");
+          await ownerClient.query("DELETE FROM ai_model WHERE name LIKE 'Detector_%'");
+          await ownerClient.query("DELETE FROM tag_template_version WHERE tag_template_id IN (SELECT id FROM tag_template WHERE name = 'Standard')");
+          await ownerClient.query("DELETE FROM tag_template WHERE name = 'Standard'");
+          await ownerClient.query("DELETE FROM rights_record WHERE purpose = 'performance_analysis' AND match_id IS NULL");
+          await ownerClient.query("DELETE FROM tenant_flag WHERE flag = 'player_clips'");
+          await ownerClient.query("DELETE FROM tg_match WHERE code LIKE 'LEAK_CHECK_%'");
+          await ownerClient.query("DELETE FROM tg_team WHERE code LIKE 'TEAM_LEAK_%'");
+          await ownerClient.query("DELETE FROM squad_member WHERE code LIKE 'P99_%'");
+          await ownerClient.query("DELETE FROM tg_invite WHERE email LIKE 'invite_%'");
+          await ownerClient.query("DELETE FROM login_lockout");
+          if (maxAuditId !== undefined) {
+            await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+          }
+          if (initialTokens.length > 0) {
+            await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+          } else {
+            await ownerClient.query("DELETE FROM sessions");
+          }
+          await ownerClient.query("COMMIT");
+        } catch (cleanupErr) {
+          await ownerClient.query("ROLLBACK").catch(() => {});
+          throw cleanupErr;
+        }
+
+        const countsAfter = await getTableCounts(ownerClient);
+        assertCountsMatch(countsBefore, countsAfter);
+        console.log(`   [PASS] Pre-run and post-cleanup table counts are IDENTICAL across all ${Object.keys(countsBefore).length} tables`);
       }
-      if (initialTokens.length > 0) {
-        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
-      } else {
-        await ownerClient.query("DELETE FROM sessions");
-      }
-      await ownerClient.query("SET session_replication_role = DEFAULT;");
-    } catch (cleanupErr) {
-      console.error("Cleanup error:", cleanupErr.message);
+    } finally {
+      ownerClient.release();
+      await appPool.end();
+      await ownerPool.end();
     }
-
-    const countsAfter = await getTableCounts(ownerClient);
-    ownerClient.release();
-
-    if (countsBefore) {
-      assertCountsMatch(countsBefore, countsAfter);
-      console.log(`   [PASS] Pre-run and post-cleanup table counts are IDENTICAL across all ${Object.keys(countsBefore).length} tables`);
-    }
-
-    await appPool.end();
-    await ownerPool.end();
   }
 }
 

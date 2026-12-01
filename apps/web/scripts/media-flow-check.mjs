@@ -21,7 +21,7 @@ import path from "node:path";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { ListObjectsV2Command, DeleteObjectsCommand } from "@aws-sdk/client-s3";
+import { ListObjectsV2Command, DeleteObjectsCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
 import { getS3Client } from "../lib/storage/s3.ts";
 import { assertNoDebris, getTableCounts } from "./db-baseline-check.mjs";
 
@@ -77,21 +77,22 @@ async function postJson(url, cookie, body) {
   return { status: res.status, data: await res.json().catch(() => null) };
 }
 
-async function getJson(url, cookie) {
-  const res = await fetch(url, { headers: { Cookie: cookie } });
+async function getJson(url, cookie, signal) {
+  const res = await fetch(url, { headers: { Cookie: cookie }, signal });
   return { status: res.status, data: await res.json().catch(() => null) };
 }
 
 function generateTestVideo(outPath) {
-  // Generate 20s 320x240 MP4 via ffmpeg inside the running mezzala-worker-test container (guaranteed to have ffmpeg)
+  // Generate 20s 320x240 MP4 via ffmpeg inside the running mezzala-worker-test container
+  const dockerCmd = process.platform === "win32" ? "wsl docker" : "docker";
   const wslOut = "/tmp/mz_media_flow_test_20s.mp4";
   execSync(
-    `wsl docker exec mezzala-worker-test ffmpeg -y -f lavfi -i testsrc=duration=20:size=320x240:rate=25 -f lavfi -i sine=frequency=440:duration=20 -c:v libx264 -preset ultrafast -c:a aac -movflags +faststart ${wslOut}`,
+    `${dockerCmd} exec mezzala-worker-test ffmpeg -y -f lavfi -i testsrc=duration=20:size=320x240:rate=25 -f lavfi -i sine=frequency=440:duration=20 -c:v libx264 -preset ultrafast -c:a aac -movflags +faststart ${wslOut}`,
     { stdio: "pipe" }
   );
-  const buf = execSync(`wsl docker exec mezzala-worker-test cat ${wslOut}`, { maxBuffer: 50 * 1024 * 1024 });
+  const buf = execSync(`${dockerCmd} exec mezzala-worker-test cat ${wslOut}`, { maxBuffer: 50 * 1024 * 1024 });
   writeFileSync(outPath, buf);
-  execSync(`wsl docker exec mezzala-worker-test rm -f ${wslOut}`, { stdio: "pipe" });
+  execSync(`${dockerCmd} exec mezzala-worker-test rm -f ${wslOut}`, { stdio: "pipe" });
 }
 
 async function run() {
@@ -101,8 +102,11 @@ async function run() {
   const { client: s3Client, bucket } = getS3Client();
   let countsBefore;
   let bucketKeysBefore = [];
+  let bucketSnapshotOk = false;
+  let sessionSnapshotOk = false;
   let maxAuditId;
   let initialTokens = [];
+  let startedUpload = null;
   const tmpVideo = path.join(os.tmpdir(), `mz_test_20s_${Date.now()}.mp4`);
   let createdMatchId = null;
 
@@ -110,11 +114,13 @@ async function run() {
     countsBefore = await getTableCounts(ownerClient);
     assertNoDebris(countsBefore);
     bucketKeysBefore = await listBucketKeys(s3Client, bucket);
+    bucketSnapshotOk = true;
 
     const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
     maxAuditId = Number(auditRes.rows[0].max);
     const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
     initialTokens = sessRes.rows.map((r) => r.token_hash);
+    sessionSnapshotOk = true;
 
     // 1. Generate 20s video with ffmpeg
     console.log("-> 1. Generating 20s MP4 video with ffmpeg...");
@@ -150,7 +156,8 @@ async function run() {
       bytes: videoBuf.length,
     });
     if (startRes.status !== 200) throw new Error(`start failed: ${JSON.stringify(startRes)}`);
-    const { asset_id, key } = startRes.data;
+    const { asset_id, key, upload_id } = startRes.data;
+    startedUpload = { key, uploadId: upload_id, finished: false };
 
     const partsRes = await getJson(`${BASE_URL}/api/media?op=parts&asset_id=${asset_id}&start_part=1&end_part=1`, qaCookie);
     if (partsRes.status !== 200 || !partsRes.data.parts?.[0]?.url) {
@@ -167,6 +174,7 @@ async function run() {
       expected_sha256: expectedSha256,
     });
     if (finRes.status !== 200) throw new Error(`finish failed: ${JSON.stringify(finRes)}`);
+    startedUpload.finished = true;
     console.log(`   [PASS] Uploaded & finished asset_id=${asset_id}, key=${key}`);
 
     // 4. Poll status until worker finishes hash, probe, proxy, thumbnails -> ready
@@ -174,7 +182,12 @@ async function run() {
     let readyData = null;
     const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
-      const st = await getJson(`${BASE_URL}/api/media?op=status&asset_id=${asset_id}`, qaCookie);
+      const remainingMs = Math.max(1000, deadline - Date.now());
+      const st = await getJson(
+        `${BASE_URL}/api/media?op=status&asset_id=${asset_id}`,
+        qaCookie,
+        AbortSignal.timeout(remainingMs)
+      );
       if (st.status !== 200) throw new Error(`status failed: ${JSON.stringify(st)}`);
       const jobs = st.data.jobs || [];
       const allFourDone = ["hash", "probe", "proxy", "thumbnails"].every(
@@ -266,8 +279,8 @@ async function run() {
       qualifiers: { outcome: "completed" },
       participants: { intended_recipient: "TEN_10" },
     });
-    if (pastEnd.status !== 400) {
-      throw new Error(`Expected 400 for video_ms after video end, got ${JSON.stringify(pastEnd)}`);
+    if (pastEnd.status !== 400 || pastEnd.data?.error !== "capture_after_video_end") {
+      throw new Error(`Expected 400 capture_after_video_end for video_ms after video end, got ${JSON.stringify(pastEnd)}`);
     }
     console.log(`   [PASS] pass.open succeeded; annotate at video_ms > duration_ms refused (${pastEnd.data.error})`);
     console.log("\nALL media-flow-check.mjs CHECKS PASSED!");
@@ -275,56 +288,74 @@ async function run() {
     try { unlinkSync(tmpVideo); } catch {}
     console.log("\n-> Cleaning up DB fixtures and test bucket objects...");
     try {
-      await ownerClient.query("SET session_replication_role = replica;");
-      if (createdMatchId) {
-        await ownerClient.query("DELETE FROM tagging_pass WHERE match_id = $1", [createdMatchId]);
-        await ownerClient.query("DELETE FROM tg_match_status WHERE match_id = $1", [createdMatchId]);
-        await ownerClient.query("DELETE FROM tg_lineup WHERE match_id = $1", [createdMatchId]);
-        await ownerClient.query("DELETE FROM tg_minors WHERE match_id = $1", [createdMatchId]);
-        await ownerClient.query("DELETE FROM sync_anchor WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id = $1)", [createdMatchId]);
-        await ownerClient.query("DELETE FROM sync_set WHERE match_id = $1", [createdMatchId]);
-        await ownerClient.query("DELETE FROM media_derivative WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id = $1)", [createdMatchId]);
-        await ownerClient.query("DELETE FROM media_job WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id = $1)", [createdMatchId]);
-        await ownerClient.query("DELETE FROM media_asset WHERE match_id = $1", [createdMatchId]);
-        await ownerClient.query("DELETE FROM rights_record WHERE match_id = $1", [createdMatchId]);
-        await ownerClient.query("DELETE FROM tg_match WHERE id = $1", [createdMatchId]);
+      try {
+        await ownerClient.query("SET session_replication_role = replica;");
+        if (createdMatchId) {
+          await ownerClient.query("DELETE FROM tagging_pass WHERE match_id = $1", [createdMatchId]);
+          await ownerClient.query("DELETE FROM tg_match_status WHERE match_id = $1", [createdMatchId]);
+          await ownerClient.query("DELETE FROM tg_lineup WHERE match_id = $1", [createdMatchId]);
+          await ownerClient.query("DELETE FROM tg_minors WHERE match_id = $1", [createdMatchId]);
+          await ownerClient.query("DELETE FROM sync_anchor WHERE sync_set_id IN (SELECT id FROM sync_set WHERE match_id = $1)", [createdMatchId]);
+          await ownerClient.query("DELETE FROM sync_set WHERE match_id = $1", [createdMatchId]);
+          await ownerClient.query("DELETE FROM media_derivative WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id = $1)", [createdMatchId]);
+          await ownerClient.query("DELETE FROM media_job WHERE asset_ref IN (SELECT id::text FROM media_asset WHERE match_id = $1)", [createdMatchId]);
+          await ownerClient.query("DELETE FROM media_asset WHERE match_id = $1", [createdMatchId]);
+          await ownerClient.query("DELETE FROM rights_record WHERE match_id = $1", [createdMatchId]);
+          await ownerClient.query("DELETE FROM tg_match WHERE id = $1", [createdMatchId]);
+        }
+        if (maxAuditId !== undefined) await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+        if (sessionSnapshotOk) {
+          if (initialTokens.length > 0) {
+            await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+          } else {
+            await ownerClient.query("DELETE FROM sessions");
+          }
+        }
+        await ownerClient.query("SET session_replication_role = DEFAULT;");
+      } catch (e) {
+        console.error("DB cleanup error:", e.message);
       }
-      if (maxAuditId !== undefined) await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
-      if (initialTokens.length > 0) {
-        await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
-      } else {
-        await ownerClient.query("DELETE FROM sessions");
+
+      if (startedUpload && !startedUpload.finished && startedUpload.uploadId) {
+        try {
+          await s3Client.send(
+            new AbortMultipartUploadCommand({
+              Bucket: bucket,
+              Key: startedUpload.key,
+              UploadId: startedUpload.uploadId,
+            })
+          );
+        } catch {}
       }
-      await ownerClient.query("DELETE FROM login_lockout");
-      await ownerClient.query("SET session_replication_role = DEFAULT;");
-    } catch (e) {
-      console.error("DB cleanup error:", e.message);
-    }
 
-    // Delete any new objects in test bucket
-    const bucketKeysAfter = await listBucketKeys(s3Client, bucket);
-    const addedKeys = bucketKeysAfter.filter((k) => !bucketKeysBefore.includes(k));
-    if (addedKeys.length > 0) {
-      await s3Client.send(
-        new DeleteObjectsCommand({
-          Bucket: bucket,
-          Delete: { Objects: addedKeys.map((Key) => ({ Key })) },
-        })
-      );
-    }
-    const finalKeys = await listBucketKeys(s3Client, bucket);
-    if (JSON.stringify(finalKeys) !== JSON.stringify(bucketKeysBefore)) {
-      throw new Error(`Test bucket objects differed after cleanup! before=${bucketKeysBefore.length}, after=${finalKeys.length}`);
-    }
-    console.log(`   [PASS] Test bucket (${bucket}) objects unchanged (${finalKeys.length} objects)`);
+      // Delete any new objects in test bucket (only if baseline snapshot succeeded)
+      if (bucketSnapshotOk) {
+        const bucketKeysAfter = await listBucketKeys(s3Client, bucket);
+        const addedKeys = bucketKeysAfter.filter((k) => !bucketKeysBefore.includes(k));
+        if (addedKeys.length > 0) {
+          await s3Client.send(
+            new DeleteObjectsCommand({
+              Bucket: bucket,
+              Delete: { Objects: addedKeys.map((Key) => ({ Key })) },
+            })
+          );
+        }
+        const finalKeys = await listBucketKeys(s3Client, bucket);
+        if (JSON.stringify(finalKeys) !== JSON.stringify(bucketKeysBefore)) {
+          throw new Error(`Test bucket objects differed after cleanup! before=${bucketKeysBefore.length}, after=${finalKeys.length}`);
+        }
+        console.log(`   [PASS] Test bucket (${bucket}) objects unchanged (${finalKeys.length} objects)`);
+      }
 
-    const countsAfter = await getTableCounts(ownerClient);
-    ownerClient.release();
-    if (countsBefore) {
-      assertCountsMatch(countsBefore, countsAfter);
-      console.log(`   [PASS] Table row counts before and after are IDENTICAL across all ${Object.keys(countsBefore).length} tables`);
+      if (countsBefore) {
+        const countsAfter = await getTableCounts(ownerClient);
+        assertCountsMatch(countsBefore, countsAfter);
+        console.log(`   [PASS] Table row counts before and after are IDENTICAL across all ${Object.keys(countsBefore).length} tables`);
+      }
+    } finally {
+      ownerClient.release();
+      await ownerPool.end();
     }
-    await ownerPool.end();
   }
 }
 

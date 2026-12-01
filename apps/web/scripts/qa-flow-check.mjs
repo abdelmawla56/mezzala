@@ -275,6 +275,9 @@ async function run() {
     console.log("   [PASS] 7. Valid correct (rev=2) + stale rev 1 decide -> 409 stale_revision");
 
     // 8. Two simultaneous decides on ann2Rev1Id (authored by annotator1, reviewed by qa_lead) -> both 200, 2 append-only qa_decision rows
+    const beforeDecCount = (
+      await ownerClient.query("SELECT count(*)::int AS cnt FROM qa_decision WHERE revision_id = $1", [ann2Rev1Id])
+    ).rows[0].cnt;
     const [sim1, sim2] = await Promise.all([
       postJson(`${BASE_URL}/api/qa`, qaCookie, { op: "decide", revision_id: ann2Rev1Id, decision: "accept" }),
       postJson(`${BASE_URL}/api/qa`, qaCookie, { op: "decide", revision_id: ann2Rev1Id, decision: "accept" }),
@@ -282,7 +285,13 @@ async function run() {
     if (sim1.status !== 200 || sim2.status !== 200) {
       throw new Error(`Simultaneous decides failed: ${sim1.status}, ${sim2.status}`);
     }
-    console.log("   [PASS] 8. Two simultaneous decides on rev 2 -> both 200 (append-only)");
+    const afterDecCount = (
+      await ownerClient.query("SELECT count(*)::int AS cnt FROM qa_decision WHERE revision_id = $1", [ann2Rev1Id])
+    ).rows[0].cnt;
+    if (afterDecCount - beforeDecCount !== 2) {
+      throw new Error(`Expected 2 new qa_decision rows on ann2Rev1Id, got ${afterDecCount - beforeDecCount}`);
+    }
+    console.log("   [PASS] 8. Two simultaneous decides on rev 2 -> both 200 (2 append-only rows persisted)");
 
     // 9. tolerance_set -> 200; non-qa_lead -> 403
     const tBadRole = await postJson(`${BASE_URL}/api/qa`, tdCookie, {
