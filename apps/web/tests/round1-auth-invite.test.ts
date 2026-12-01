@@ -165,23 +165,30 @@ describe("Round 1a: Auth & Invite Security Findings", () => {
   });
 
   it("7. Pre-auth IP rate limit triggers 429 before password check", async () => {
-    if (typeof resetIpRateLimit === "function") resetIpRateLimit();
-    const testIp = "198.51.100.77";
-    let saw429 = false;
-    for (let i = 0; i < 25; i++) {
-      const req = new Request("http://localhost:3600/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-forwarded-for": testIp },
-        body: JSON.stringify({ email: `ip_rl_${i}@mezzala.test`, password: "wrong" }),
-      });
-      const res = await LOGIN_POST(req);
-      if (res.status === 429) {
-        saw429 = true;
-        break;
+    const prevTrustProxy = process.env.TRUST_PROXY;
+    process.env.TRUST_PROXY = "true";
+    try {
+      if (typeof resetIpRateLimit === "function") await resetIpRateLimit();
+      const testIp = "198.51.100.77";
+      let saw429 = false;
+      for (let i = 0; i < 25; i++) {
+        const req = new Request("http://localhost:3600/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "x-forwarded-for": testIp },
+          body: JSON.stringify({ email: `ip_rl_${i}@mezzala.test`, password: "wrong" }),
+        });
+        const res = await LOGIN_POST(req);
+        if (res.status === 429) {
+          saw429 = true;
+          break;
+        }
       }
+      expect(saw429).toBe(true);
+      if (typeof resetIpRateLimit === "function") await resetIpRateLimit();
+    } finally {
+      if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+      else process.env.TRUST_PROXY = prevTrustProxy;
     }
-    expect(saw429).toBe(true);
-    if (typeof resetIpRateLimit === "function") resetIpRateLimit();
   });
 
   it("8. Invite role delegation: qa_lead cannot invite admin or qa_lead (403); admin can", async () => {

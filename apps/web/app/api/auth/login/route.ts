@@ -16,6 +16,17 @@ function isValidOrigin(req: Request): boolean {
   return false;
 }
 
+export function extractClientIp(req: Request): string | null {
+  if (process.env.TRUST_PROXY === "true") {
+    return (
+      req.headers.get("x-forwarded-for")?.split(",")[0].trim() ||
+      req.headers.get("x-real-ip")?.trim() ||
+      null
+    );
+  }
+  return null;
+}
+
 export async function POST(req: Request) {
   // 1. Strict Origin check (scheme + host + port)
   if (!isValidOrigin(req)) {
@@ -51,10 +62,7 @@ export async function POST(req: Request) {
     return apiError("invalid_credentials", 400, "البريد الإلكتروني وكلمة المرور مطلوبان");
   }
 
-  const ip =
-    req.headers.get("x-forwarded-for")?.split(",")[0].trim() ||
-    req.headers.get("x-real-ip") ||
-    "127.0.0.1";
+  const ip = extractClientIp(req);
 
   const result = await signIn(email, password, ip);
   if (!result.success || !result.token) {

@@ -20,33 +20,52 @@ export const MAX_FAILED_ATTEMPTS = 5;
 export const LOCKOUT_DURATION_MS = 15 * 60 * 1000; // 15 minutes
 
 // ---------------------------------------------------------------------------
-// IP-based pre-authentication rate limit (Round 1a fix: CodeRabbit finding)
-// In-memory, keyed by client IP. Resets on a rolling per-minute window.
-// Limit: 20 attempts per minute per IP. Export resetIpRateLimit for tests.
+// IP-based pre-authentication rate limit (Round 1b: DB-backed, TTL-expiring)
+// Keyed by resolved client IP. Never puts unresolvable (null) IPs in one bucket.
+// Limit: 20 attempts per minute per IP (500 for loopback in non-production).
 // ---------------------------------------------------------------------------
-interface IpBucket { count: number; resetAt: number }
-const ipBuckets = new Map<string, IpBucket>();
 export const IP_RATE_LIMIT = 20;
 export const IP_RATE_WINDOW_MS = 60_000;
 
-export function checkIpRateLimit(ip: string): boolean {
+export function canonicalLockoutKey(email: string): string {
+  return email.toLowerCase().trim();
+}
+
+export async function checkIpRateLimit(ip: string | null): Promise<boolean> {
+  if (!ip) {
+    // Do not lump clients without a resolvable address into one shared bucket
+    return false;
+  }
   const limit =
     process.env.NODE_ENV !== "production" && (ip === "127.0.0.1" || ip === "::1")
       ? 500
       : IP_RATE_LIMIT;
-  const now = Date.now();
-  let bucket = ipBuckets.get(ip);
-  if (!bucket || now >= bucket.resetAt) {
-    bucket = { count: 0, resetAt: now + IP_RATE_WINDOW_MS };
-    ipBuckets.set(ip, bucket);
-  }
-  bucket.count += 1;
-  return bucket.count > limit;
+
+  // Opportunistically purge expired buckets
+  await pool.query("DELETE FROM ip_rate_limit WHERE reset_at <= now()").catch(() => {});
+
+  const res = await pool.query(
+    `INSERT INTO ip_rate_limit (ip, attempts, reset_at)
+     VALUES ($1, 1, now() + ($2 * interval '1 ms'))
+     ON CONFLICT (ip) DO UPDATE SET
+       attempts = CASE
+         WHEN ip_rate_limit.reset_at <= now() THEN 1
+         ELSE ip_rate_limit.attempts + 1
+       END,
+       reset_at = CASE
+         WHEN ip_rate_limit.reset_at <= now() THEN now() + ($2 * interval '1 ms')
+         ELSE ip_rate_limit.reset_at
+       END
+     RETURNING attempts`,
+    [ip, IP_RATE_WINDOW_MS]
+  );
+  const count = res.rows[0]?.attempts ?? 1;
+  return count > limit;
 }
 
 /** Reset all IP buckets — for tests only. */
-export function resetIpRateLimit(): void {
-  ipBuckets.clear();
+export async function resetIpRateLimit(): Promise<void> {
+  await pool.query("DELETE FROM ip_rate_limit");
 }
 
 /**
@@ -58,7 +77,7 @@ export async function checkLockout(email: string): Promise<{ locked: boolean; re
   // No try/catch: DB error propagates to caller so it can return 503.
   const res = await pool.query(
     "SELECT failed_attempts, locked_until FROM login_lockout WHERE email = $1",
-    [email.toLowerCase().trim()]
+    [canonicalLockoutKey(email)]
   );
   if (!res.rows[0]) return { locked: false };
   const row = res.rows[0];
@@ -74,45 +93,43 @@ export async function checkLockout(email: string): Promise<{ locked: boolean; re
 
 /**
  * Record a failed attempt in `login_lockout`.
- * Atomic upsert: increments counter and sets locked_until in one statement (Round 1a fix).
+ * Atomic upsert: resets counter after prior lock expiry, increments and sets locked_until in one statement.
+ * Throws on DB failure so callers fail closed (503).
  */
 export async function recordFailedAttempt(email: string): Promise<{ locked: boolean; attempts: number }> {
-  const normEmail = email.toLowerCase().trim();
-  try {
-    const res = await pool.query(
-      `INSERT INTO login_lockout (email, failed_attempts, last_failed_at, locked_until)
-       VALUES ($1, 1, now(), CASE WHEN 1 >= $2 THEN now() + ($3 * interval '1 ms') ELSE NULL END)
-       ON CONFLICT (email) DO UPDATE SET
-         failed_attempts = login_lockout.failed_attempts + 1,
-         last_failed_at = now(),
-         locked_until = CASE
-           WHEN login_lockout.failed_attempts + 1 >= $2 THEN now() + ($3 * interval '1 ms')
-           ELSE NULL
-         END
-       RETURNING failed_attempts, locked_until`,
-      [normEmail, MAX_FAILED_ATTEMPTS, LOCKOUT_DURATION_MS]
-    );
-    const attempts = res.rows[0]?.failed_attempts ?? 1;
-    const locked = res.rows[0]?.locked_until != null;
-    return { locked, attempts };
-  } catch (err: any) {
-    console.error("recordFailedAttempt query error:", err.message);
-    return { locked: false, attempts: 1 };
-  }
+  const normEmail = canonicalLockoutKey(email);
+  const res = await pool.query(
+    `INSERT INTO login_lockout (email, failed_attempts, last_failed_at, locked_until)
+     VALUES ($1, 1, now(), CASE WHEN 1 >= $2 THEN now() + ($3 * interval '1 ms') ELSE NULL END)
+     ON CONFLICT (email) DO UPDATE SET
+       failed_attempts = CASE
+         WHEN login_lockout.locked_until IS NOT NULL AND login_lockout.locked_until <= now() THEN 1
+         ELSE login_lockout.failed_attempts + 1
+       END,
+       last_failed_at = now(),
+       locked_until = CASE
+         WHEN login_lockout.locked_until IS NOT NULL AND login_lockout.locked_until <= now()
+           THEN CASE WHEN 1 >= $2 THEN now() + ($3 * interval '1 ms') ELSE NULL END
+         WHEN login_lockout.failed_attempts + 1 >= $2 THEN now() + ($3 * interval '1 ms')
+         ELSE NULL
+       END
+     RETURNING failed_attempts, locked_until`,
+    [normEmail, MAX_FAILED_ATTEMPTS, LOCKOUT_DURATION_MS]
+  );
+  const attempts = res.rows[0]?.failed_attempts ?? 1;
+  const locked = res.rows[0]?.locked_until != null;
+  return { locked, attempts };
 }
 
 /**
  * Reset failed attempts on successful authentication.
+ * Throws on DB failure so callers return 503.
  */
 export async function resetFailedAttempts(email: string): Promise<void> {
-  try {
-    await pool.query(
-      "UPDATE login_lockout SET failed_attempts = 0, locked_until = NULL WHERE email = $1",
-      [email.toLowerCase().trim()]
-    );
-  } catch (err: any) {
-    console.error("resetFailedAttempts query error:", err.message);
-  }
+  await pool.query(
+    "UPDATE login_lockout SET failed_attempts = 0, locked_until = NULL WHERE email = $1",
+    [canonicalLockoutKey(email)]
+  );
 }
 
 export function hashToken(token: string): string {
@@ -130,17 +147,22 @@ export interface SignInResult {
 export async function signIn(
   email: string,
   password: string,
-  ip = "127.0.0.1"
+  ip: string | null = null
 ): Promise<SignInResult> {
   if (!email || !password) {
     return { success: false, error: "email_and_password_required", status: 400 };
   }
 
-  const normEmail = email.toLowerCase().trim();
+  const normEmail = canonicalLockoutKey(email);
 
   // Pre-authentication IP rate limit before any DB/password check
-  if (checkIpRateLimit(ip)) {
-    return { success: false, error: "rate_limited", status: 429 };
+  try {
+    if (await checkIpRateLimit(ip)) {
+      return { success: false, error: "rate_limited", status: 429 };
+    }
+  } catch (err: any) {
+    console.error("checkIpRateLimit error (failing closed):", err?.message);
+    return { success: false, error: "service_unavailable", status: 503 };
   }
 
   // Check rate limiting and lockout from database (Pack risk T8) — fail CLOSED on DB error
@@ -166,7 +188,12 @@ export async function signIn(
   if (res.rows.length === 0) {
     // Unknown email: run dummy bcrypt compare (cost 10) to equalise timing with real passwords
     await bcrypt.compare(password, DUMMY_HASH);
-    await recordFailedAttempt(normEmail);
+    try {
+      await recordFailedAttempt(normEmail);
+    } catch (err: any) {
+      console.error("recordFailedAttempt error (failing closed):", err?.message);
+      return { success: false, error: "service_unavailable", status: 503 };
+    }
     await pool.query(
       `INSERT INTO audit_log (user_id, club_id, action, entity, entity_id)
        VALUES (NULL, NULL, 'LOGIN_FAILED', 'users', $1)`,
@@ -180,7 +207,12 @@ export async function signIn(
   // Compare password against stored hash (both cost 10)
   const isValid = await bcrypt.compare(password, userRow.password_hash || "");
   if (!isValid) {
-    await recordFailedAttempt(normEmail);
+    try {
+      await recordFailedAttempt(normEmail);
+    } catch (err: any) {
+      console.error("recordFailedAttempt error (failing closed):", err?.message);
+      return { success: false, error: "service_unavailable", status: 503 };
+    }
     await pool.query(
       `INSERT INTO audit_log (user_id, club_id, action, entity, entity_id)
        VALUES ($1, NULL, 'LOGIN_FAILED', 'users', $2)`,
@@ -189,19 +221,40 @@ export async function signIn(
     return { success: false, error: "invalid_credentials", status: 401 };
   }
 
-  // Successful login: reset failed attempts in DB
-  await resetFailedAttempts(normEmail);
-
   // Generate 32-byte cryptographically secure random token
   const token = randomBytes(32).toString("hex");
   const tokenHash = hashToken(token);
 
-  // Store in sessions with 7-day expiry
-  await pool.query(
-    `INSERT INTO sessions (token_hash, user_id, expires_at)
-     VALUES ($1, $2, NOW() + interval '7 days')`,
-    [tokenHash, userRow.id]
-  );
+  // Final lock check, counter reset, and session creation in ONE transaction against the same lockout row
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const lockRowRes = await client.query(
+      "SELECT locked_until FROM login_lockout WHERE email = $1 FOR UPDATE",
+      [normEmail]
+    );
+    const lockedUntil = lockRowRes.rows[0]?.locked_until;
+    if (lockedUntil && new Date(lockedUntil).getTime() > Date.now()) {
+      await client.query("ROLLBACK");
+      return { success: false, error: "account_locked", status: 429 };
+    }
+    await client.query(
+      "UPDATE login_lockout SET failed_attempts = 0, locked_until = NULL WHERE email = $1",
+      [normEmail]
+    );
+    await client.query(
+      `INSERT INTO sessions (token_hash, user_id, expires_at)
+       VALUES ($1, $2, NOW() + interval '7 days')`,
+      [tokenHash, userRow.id]
+    );
+    await client.query("COMMIT");
+  } catch (err: any) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("signIn session/lockout transaction error:", err?.message);
+    return { success: false, error: "service_unavailable", status: 503 };
+  } finally {
+    client.release();
+  }
 
   // Audit login event
   await pool.query(

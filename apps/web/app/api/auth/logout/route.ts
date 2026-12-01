@@ -1,19 +1,13 @@
 // apps/web/app/api/auth/logout/route.ts
 import { signOut } from "../../../../lib/auth.ts";
-import { apiError, apiResponse } from "../../../../lib/tg/core.ts";
+import { apiError, apiResponse, extractSessionToken, isValidOrigin } from "../../../../lib/tg/core.ts";
 
 export async function POST(req: Request) {
-  let rawToken: string | null = null;
-  const cookieHeader = req.headers.get("cookie");
-  if (cookieHeader) {
-    const cookies = Object.fromEntries(
-      cookieHeader.split(";").map((c) => {
-        const [k, ...v] = c.trim().split("=");
-        return [k, v.join("=")];
-      })
-    );
-    rawToken = cookies["mz_session"] || null;
+  if (!isValidOrigin(req)) {
+    return apiError("invalid_origin", 403);
   }
+
+  const rawToken = extractSessionToken(req);
 
   if (rawToken) {
     try {

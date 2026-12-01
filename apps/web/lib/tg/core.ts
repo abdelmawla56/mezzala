@@ -90,11 +90,14 @@ export function apiResponse(data: any, status = 200, headers: HeadersInit = {}):
   });
 }
 
-/**
- * Extracts and validates the authenticated user from the session cookie or authorization header.
- * Pack §5.1: token stored as SHA-256 hash in sessions table, 7-day expiry.
- */
-export async function who(req: Request): Promise<UserSession | null> {
+export class SessionLookupError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionLookupError";
+  }
+}
+
+export function extractSessionToken(req: Request): string | null {
   let rawToken: string | null = null;
 
   // 1. From mz_session cookie
@@ -117,6 +120,16 @@ export async function who(req: Request): Promise<UserSession | null> {
     }
   }
 
+  return rawToken || null;
+}
+
+/**
+ * Extracts and validates the authenticated user from the session cookie or authorization header.
+ * Pack §5.1: token stored as SHA-256 hash in sessions table, 7-day expiry.
+ * Throws SessionLookupError on DB failure so callers return 503 (never signed-out 401).
+ */
+export async function who(req: Request): Promise<UserSession | null> {
+  const rawToken = extractSessionToken(req);
   if (!rawToken) return null;
 
   const tokenHash = createHash("sha256").update(rawToken).digest("hex");
@@ -144,8 +157,8 @@ export async function who(req: Request): Promise<UserSession | null> {
       name: row.name,
       name_ar: row.name_ar,
     };
-  } catch {
-    return null;
+  } catch (err: any) {
+    throw new SessionLookupError(err?.message || "session lookup failed");
   }
 }
 
@@ -162,7 +175,7 @@ export function tenantFor(user: UserSession, requested?: string | null): ClubId 
 /**
  * Validates request Origin against configured WEB_ORIGIN (scheme + host + port).
  */
-function isValidOrigin(req: Request): boolean {
+export function isValidOrigin(req: Request): boolean {
   const origin = req.headers.get("origin");
   if (!origin) return true; // Direct/same-origin curl or server-to-server
 
@@ -189,8 +202,16 @@ export function wrapRoute(
   handler: (ctx: RouteContext) => Promise<Response>
 ) {
   return async (req: Request): Promise<Response> => {
-    // 1. Enforce Authentication first: signed-out gives 401 before ANY other logic
-    const user = await who(req);
+    // 1. Enforce Authentication first: signed-out gives 401 before ANY other logic; DB failure gives 503
+    let user: UserSession | null = null;
+    try {
+      user = await who(req);
+    } catch (err: any) {
+      if (err instanceof SessionLookupError) {
+        return apiError("service_unavailable", 503, "الخدمة غير متاحة مؤقتاً");
+      }
+      throw err;
+    }
     if (!user) {
       return apiError("unauthorized", 401);
     }
@@ -227,9 +248,19 @@ export function wrapRoute(
         return apiError("invalid_request", 400, "صيغة JSON غير صحيحة");
       }
 
-      if (body && typeof body === "object") {
-        if (body.op) op = String(body.op);
-        if (body.club) requestedClub = String(body.club);
+      if (body && typeof body === "object" && !Array.isArray(body)) {
+        if (body.op !== undefined && body.op !== null) {
+          if (typeof body.op !== "string") {
+            return apiError("invalid_request", 400, "المعامل op يجب أن يكون نصاً");
+          }
+          op = body.op;
+        }
+        if (body.club !== undefined && body.club !== null) {
+          if (typeof body.club !== "string") {
+            return apiError("invalid_request", 400, "المعامل club يجب أن يكون نصاً");
+          }
+          requestedClub = body.club;
+        }
       }
     } else {
       requestedClub = searchParams.get("club");
