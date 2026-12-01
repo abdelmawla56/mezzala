@@ -33,7 +33,7 @@ console.log(`Starting isolated test server on port 3601 (DB=${testEnv.DATABASE_U
 
 const child = spawn("npx", ["next", "dev", "-p", "3601"], {
   cwd: webDir,
-  env: { ...process.env, ...testEnv, MZ_ENV_FILE: ".env.test.local" },
+  env: { ...process.env, ...testEnv, MZ_ENV_FILE: ".env.test.local", NEXT_DIST_DIR: ".next-test" },
   stdio: "inherit",
   shell: true,
 });

@@ -113,6 +113,8 @@ describe("Round 1c: Media & Minors Security Findings", () => {
       await ownerPool.query("DELETE FROM media_asset WHERE match_id = $1", [matchId]);
       await ownerPool.query("DELETE FROM rights_record WHERE id = $1", [rightsId]);
       await ownerPool.query("DELETE FROM tg_match WHERE id = $1", [matchId]);
+      await ownerPool.query("DELETE FROM tenant_flag WHERE club_id = 'GCLUB' AND flag = 'player_clips'");
+      await ownerPool.query("DELETE FROM audit_log WHERE (entity = 'media_asset' AND entity_id IN ($1, $2)) OR (entity = 'tg_lineup' AND entity_id = $3)", [String(failedAssetId), String(readyAssetId), String(matchId)]);
       await ownerPool.query("DELETE FROM tg_team WHERE code IN ('R1CH', 'R1CA')");
       await ownerPool.query("SET session_replication_role = DEFAULT;");
     } finally {

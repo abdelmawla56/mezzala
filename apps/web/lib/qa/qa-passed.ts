@@ -97,7 +97,7 @@ export function canonicalSnapshotDigest(input: {
   const canonicalize = (val: unknown): unknown => {
     if (Array.isArray(val)) return val.map(canonicalize);
     if (val !== null && typeof val === "object") {
-      const sorted: Record<string, unknown> = {};
+      const sorted: Record<string, unknown> = Object.create(null);
       for (const k of Object.keys(val as Record<string, unknown>).sort()) {
         sorted[k] = canonicalize((val as Record<string, unknown>)[k]);
       }

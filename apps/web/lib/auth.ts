@@ -7,7 +7,7 @@
 
 import { randomBytes, createHash } from "node:crypto";
 import bcrypt from "bcryptjs";
-import pool from "./db.ts";
+import pool, { ensureRuntimeRoleGuard } from "./db.ts";
 import { who, tenantFor, type UserSession, type Role } from "./tg/core.ts";
 
 export { who, tenantFor };
@@ -155,6 +155,13 @@ export async function signIn(
 
   const normEmail = canonicalLockoutKey(email);
 
+  try {
+    await ensureRuntimeRoleGuard(pool);
+  } catch (err: any) {
+    console.error("ensureRuntimeRoleGuard error in signIn:", err?.message);
+    return { success: false, error: "service_unavailable", status: 503 };
+  }
+
   // Pre-authentication IP rate limit before any DB/password check
   try {
     if (await checkIpRateLimit(ip)) {
@@ -278,6 +285,7 @@ export async function signIn(
 
 export async function signOut(token: string): Promise<void> {
   if (!token) return;
+  await ensureRuntimeRoleGuard(pool);
   const tokenHash = hashToken(token);
   await pool.query(`DELETE FROM sessions WHERE token_hash = $1`, [tokenHash]);
 }

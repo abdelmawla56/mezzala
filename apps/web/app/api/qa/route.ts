@@ -73,12 +73,20 @@ const POST_ROLES: Record<string, Role[]> = {
   run: ["annotator", "qa_lead", "analyst", "admin"],
 };
 
+function parseOptionalPositiveInt(raw: string | null): { value?: number; invalid?: boolean } {
+  if (raw === null) return { value: undefined };
+  if (!/^[1-9]\d*$/.test(raw)) return { invalid: true };
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n > 2147483647) return { invalid: true };
+  return { value: n };
+}
+
 export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
   if (!op) {
     return apiError("missing_op", 400);
   }
 
-  const allowedRoles = GET_ROLES[op];
+  const allowedRoles = Object.hasOwn(GET_ROLES, op) ? GET_ROLES[op] : undefined;
   if (!allowedRoles) {
     return apiError("unknown_op", 400, `العملية ${op} غير مدعومة`);
   }
@@ -109,9 +117,10 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
     }
 
     case "adjudications": {
-      const matchParam = searchParams.get("match_id") || searchParams.get("match");
-      const matchId = matchParam ? Number(matchParam) : undefined;
-      result = await getQaAdjudications(club, user.id, matchId);
+      const matchParam = searchParams.get("match_id") ?? searchParams.get("match");
+      const parsed = parseOptionalPositiveInt(matchParam);
+      if (parsed.invalid) return apiError("invalid_request", 400, "معرف المباراة غير صالح");
+      result = await getQaAdjudications(club, user.id, parsed.value);
       break;
     }
 
@@ -121,16 +130,18 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
     }
 
     case "sources": {
-      const matchParam = searchParams.get("match_id") || searchParams.get("match");
-      const matchId = matchParam ? Number(matchParam) : undefined;
-      result = await getQaSources(club, matchId);
+      const matchParam = searchParams.get("match_id") ?? searchParams.get("match");
+      const parsed = parseOptionalPositiveInt(matchParam);
+      if (parsed.invalid) return apiError("invalid_request", 400, "معرف المباراة غير صالح");
+      result = await getQaSources(club, parsed.value);
       break;
     }
 
     case "agreement": {
-      const matchParam = searchParams.get("match_id") || searchParams.get("match");
-      const matchId = matchParam ? Number(matchParam) : undefined;
-      result = await getQaAgreement(club, matchId);
+      const matchParam = searchParams.get("match_id") ?? searchParams.get("match");
+      const parsed = parseOptionalPositiveInt(matchParam);
+      if (parsed.invalid) return apiError("invalid_request", 400, "معرف المباراة غير صالح");
+      result = await getQaAgreement(club, parsed.value);
       break;
     }
 
@@ -171,7 +182,7 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     return apiError("missing_op", 400);
   }
 
-  const allowedRoles = POST_ROLES[op];
+  const allowedRoles = Object.hasOwn(POST_ROLES, op) ? POST_ROLES[op] : undefined;
   if (!allowedRoles) {
     return apiError("unknown_op", 400, `العملية ${op} غير مدعومة`);
   }

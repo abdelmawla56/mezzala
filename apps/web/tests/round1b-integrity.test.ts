@@ -53,6 +53,7 @@ describe("Round 1b Cluster C: Integrity hardening", () => {
         await c.query(`DELETE FROM rights_record WHERE match_id = ANY($1::int[])`, [createdMatchIds]);
         await c.query(`DELETE FROM tg_match WHERE id = ANY($1::int[])`, [createdMatchIds]);
       }
+      await c.query(`DELETE FROM audit_log WHERE action IN ('PASS_SUBMIT', 'ANNOTATE', 'QA_COUNTING_ASSIGN', 'QA_DECIDE', 'QA_CORRECT')`);
       await c.query(`DELETE FROM sessions WHERE token_hash = $1`, [annotatorHash]);
       await c.query("COMMIT");
     } finally {

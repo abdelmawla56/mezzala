@@ -289,8 +289,8 @@ async function main() {
         const pos = i === 1 ? "GK" : i <= 6 ? "DF" : i <= 14 ? "MF" : "FW";
         await client.query(
           `INSERT INTO squad_member (club_id, code, name, name_ar, shirt, position)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           ON CONFLICT DO NOTHING`,
+           SELECT $1, $2, $3, $4, $5, $6
+            WHERE NOT EXISTS (SELECT 1 FROM squad_member WHERE club_id = $1 AND code = $2)`,
           [t.id, code, name, name_ar, shirt, pos]
         );
       }
@@ -301,8 +301,8 @@ async function main() {
     for (const t of TENANTS) {
       await client.query(
         `INSERT INTO ai_model (club_id, name, adapter, supported_terms)
-         VALUES ($1, 'test_replay', 'test_replay', ARRAY['pass','shot'])
-         ON CONFLICT DO NOTHING`,
+         SELECT $1, 'test_replay', 'test_replay', ARRAY['pass','shot']
+          WHERE NOT EXISTS (SELECT 1 FROM ai_model WHERE club_id = $1 AND name = 'test_replay')`,
         [t.id]
       );
     }

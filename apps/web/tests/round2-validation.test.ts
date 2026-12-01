@@ -142,6 +142,21 @@ describe("Round 2: Validation Hardening", () => {
     );
     // Should be 400 (unknown op / invalid op type), not a valid op execution
     expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe("invalid_request");
+
+    // Singleton array ["annotate"] must also be rejected as invalid_request (not coerced to "annotate")
+    const resSingle = await TAGGING_POST(
+      new Request("http://localhost:3600/api/tagging", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: `mz_session=${tokens.qa_lead}`,
+        },
+        body: JSON.stringify({ op: ["annotate"], pass_id: 1, term_code: "pass", side: "own", video_ms: 1000, client_op_id: "r2-arr-op" }),
+      })
+    );
+    expect(resSingle.status).toBe(400);
+    expect((await resSingle.json()).error).toBe("invalid_request");
   });
 
   it("V2b: body.op as object is rejected with 400", async () => {

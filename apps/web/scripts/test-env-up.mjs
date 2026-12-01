@@ -54,8 +54,8 @@ async function run() {
   try { execSync(`${dockerCmd} rm -f mezzala-worker-test`, { stdio: "ignore" }); } catch {}
   execSync(`${dockerCmd} compose -f "${composeFile}" --profile test up -d worker-test`, { stdio: "inherit" });
 
-  console.log("4. Clearing stale .next and launching dev:test on port 3601...");
-  rmSync(path.resolve(webDir, ".next"), { recursive: true, force: true });
+  console.log("4. Clearing stale .next-test and launching dev:test on port 3601...");
+  rmSync(path.resolve(webDir, ".next-test"), { recursive: true, force: true });
   const outFd = openSync(logFile, "w");
   const child = spawn("node", ["scripts/dev-test.mjs"], {
     cwd: webDir,
@@ -69,7 +69,10 @@ async function run() {
   let ready = false;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch("http://localhost:3601/api/media");
+      const remaining = Math.max(1000, Math.min(5000, deadline - Date.now()));
+      const res = await fetch("http://localhost:3601/api/media", {
+        signal: AbortSignal.timeout(remaining),
+      });
       if (res.status === 401) {
         ready = true;
         break;
