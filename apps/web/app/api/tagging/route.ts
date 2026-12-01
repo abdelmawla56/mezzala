@@ -74,7 +74,7 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
       if (!id || isNaN(id)) {
         return apiError("invalid_request", 400, "معرف المباراة مطلوب");
       }
-      const res = await getMatchDetail(club, id);
+      const res = await getMatchDetail(club, id, user.id);
       if (res.error) {
         return apiError(res.error, res.status, res.error_ar);
       }

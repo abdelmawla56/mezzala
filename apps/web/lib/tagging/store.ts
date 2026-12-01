@@ -105,7 +105,7 @@ export async function getMatches(clubId: ClubId, userId: number, userRole: Role)
  * 2. match&id=: TG-02…05 detail: lineups, minors, timeline, directions, assets, passes, rights, templates, assignments
  * Pack Citation: §4.1 table, page 75
  */
-export async function getMatchDetail(clubId: ClubId, matchId: number): Promise<StoreResult> {
+export async function getMatchDetail(clubId: ClubId, matchId: number, userId?: number): Promise<StoreResult> {
   return withTenant(pool, clubId, async (c) => {
     const matchRes = await c.query(
       `SELECT m.*,
@@ -124,7 +124,15 @@ export async function getMatchDetail(clubId: ClubId, matchId: number): Promise<S
 
     const match = matchRes.rows[0];
 
-    const lineups = await c.query(`SELECT * FROM tg_lineup WHERE match_id = $1 AND club_id = $2 ORDER BY side, starter DESC, shirt`, [matchId, clubId]);
+    const lineups = await c.query(
+      `SELECT * FROM tg_lineup
+        WHERE match_id = $1 AND club_id = $2
+          AND (side, version) IN (
+            SELECT side, MAX(version) FROM tg_lineup WHERE match_id = $1 AND club_id = $2 GROUP BY side
+          )
+        ORDER BY side, starter DESC, shirt`,
+      [matchId, clubId]
+    );
     const minors = await c.query(`SELECT * FROM tg_minors WHERE match_id = $1 AND club_id = $2`, [matchId, clubId]);
     const timeline = await c.query(
       `SELECT * FROM tg_timeline
@@ -141,7 +149,26 @@ export async function getMatchDetail(clubId: ClubId, matchId: number): Promise<S
     );
     const directions = await c.query(`SELECT * FROM tg_direction WHERE match_id = $1 AND club_id = $2 ORDER BY period`, [matchId, clubId]);
     const assets = await ingestJobResultsForMatch(c, clubId, matchId, null);
-    const passes = await c.query(`SELECT * FROM tagging_pass WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
+    let isBlindHolder = false;
+    if (userId !== undefined) {
+      const blindCheck = await c.query(
+        `SELECT 1 FROM tagging_pass
+          WHERE match_id = $1 AND club_id = $2 AND user_id = $3
+            AND (blind = true OR purpose = 'blind_second')
+          LIMIT 1`,
+        [matchId, clubId, userId]
+      );
+      isBlindHolder = blindCheck.rows.length > 0;
+    }
+    const passes = isBlindHolder
+      ? await c.query(
+          `SELECT * FROM tagging_pass WHERE match_id = $1 AND club_id = $2 AND user_id = $3 ORDER BY id`,
+          [matchId, clubId, userId]
+        )
+      : await c.query(
+          `SELECT * FROM tagging_pass WHERE match_id = $1 AND club_id = $2 ORDER BY id`,
+          [matchId, clubId]
+        );
     const rights = await c.query(`SELECT * FROM rights_record WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
     const templates = await c.query(`SELECT * FROM tag_template WHERE club_id = $1 ORDER BY id`, [clubId]);
     const assignments = await c.query(`SELECT * FROM tg_assignment WHERE match_id = $1 AND club_id = $2 ORDER BY id`, [matchId, clubId]);
@@ -1400,16 +1427,23 @@ export async function annotate(
       return { status: 403, error: "forbidden", error_ar: "الوسم متاح لمالكه فقط" };
     }
 
-    // 2. Idempotency on client_op_id (scoped to club + verified pass)
+    // 2. Idempotency on client_op_id (scoped to club; collision with another pass is 409 conflict)
     const existing = await c.query(
       `SELECT a.id, a.client_op_id, a.match_id, a.pass_id, ar.id AS revision_id, ar.rev, ar.term_code, ar.video_ms, ar.period_ms, ar.state
          FROM annotation a
-         JOIN annotation_revision ar ON ar.annotation_id = a.id
-        WHERE a.client_op_id = $1 AND a.club_id = $2 AND a.pass_id = $3
-        ORDER BY ar.rev DESC LIMIT 1`,
-      [body.client_op_id, clubId, pass.id]
+         LEFT JOIN annotation_revision ar ON ar.annotation_id = a.id
+        WHERE a.client_op_id = $1 AND a.club_id = $2
+        ORDER BY ar.rev DESC NULLS LAST LIMIT 1`,
+      [body.client_op_id, clubId]
     );
     if (existing.rows.length > 0) {
+      if (Number(existing.rows[0].pass_id) !== Number(pass.id)) {
+        return {
+          status: 409,
+          error: "client_op_id_conflict",
+          error_ar: "معرف العملية مستخدم في وسم آخر",
+        };
+      }
       return {
         status: 200,
         data: {
@@ -1436,11 +1470,16 @@ export async function annotate(
     }
 
     // 4. checkContent validations:
-    // a. Capture time after end of video
-    const mediaRes = await c.query(
-      "SELECT duration_ms FROM media_asset WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') ORDER BY id ASC LIMIT 1",
-      [pass.match_id, clubId]
-    );
+    // a. Capture time after end of video (use pass's own media_asset_id when set)
+    const mediaRes = pass.media_asset_id
+      ? await c.query(
+          "SELECT duration_ms FROM media_asset WHERE id = $1 AND club_id = $2",
+          [pass.media_asset_id, clubId]
+        )
+      : await c.query(
+          "SELECT duration_ms FROM media_asset WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') ORDER BY id ASC LIMIT 1",
+          [pass.match_id, clubId]
+        );
     if (mediaRes.rows.length > 0 && mediaRes.rows[0].duration_ms) {
       if (body.video_ms > Number(mediaRes.rows[0].duration_ms)) {
         return { status: 400, error: "capture_after_video_end", error_ar: "وقت الالتقاط بعد نهاية الفيديو" };
@@ -1788,12 +1827,17 @@ export async function reviseAnnotation(
       if (!Number.isFinite(nextVideoMs) || nextVideoMs < 0) {
         return { status: 400, error: "invalid_video_ms", error_ar: "وقت الفيديو غير صالح" };
       }
-      const mediaRes = await c.query(
-        `SELECT duration_ms FROM media_asset
-          WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') AND duration_ms IS NOT NULL
-          ORDER BY id ASC LIMIT 1`,
-        [ann.match_id, clubId]
-      );
+      const mediaRes = latestRev.media_asset_id
+        ? await c.query(
+            `SELECT duration_ms FROM media_asset WHERE id = $1 AND club_id = $2 AND duration_ms IS NOT NULL`,
+            [latestRev.media_asset_id, clubId]
+          )
+        : await c.query(
+            `SELECT duration_ms FROM media_asset
+              WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') AND duration_ms IS NOT NULL
+              ORDER BY id ASC LIMIT 1`,
+            [ann.match_id, clubId]
+          );
       if (mediaRes.rows.length > 0 && nextVideoMs > Number(mediaRes.rows[0].duration_ms)) {
         return { status: 400, error: "capture_after_video_end", error_ar: "وقت الالتقاط بعد نهاية الفيديو" };
       }
@@ -1955,7 +1999,16 @@ export async function submitPass(
       return { status: 400, error: "coverage_required", error_ar: "لا يمكن تسليم الوسم دون تغطية معلنة" };
     }
 
-    await c.query("UPDATE tagging_pass SET status = 'submitted' WHERE id = $1 AND club_id = $2", [body.pass_id, clubId]);
+    // Serialize last-open-pass detection per match by locking the match row
+    await c.query("SELECT id FROM tg_match WHERE id = $1 AND club_id = $2 FOR UPDATE", [pass.match_id, clubId]);
+
+    const upd = await c.query(
+      "UPDATE tagging_pass SET status = 'submitted' WHERE id = $1 AND club_id = $2 AND status = 'open' RETURNING id",
+      [body.pass_id, clubId]
+    );
+    if (upd.rowCount === 0) {
+      return { status: 400, error: "pass_not_open", error_ar: "الوسم تم تسليمه بالفعل أو تم إلغاؤه" };
+    }
 
     // Match status transition: write 'in_review' ONLY when the LAST OPEN pass is submitted
     // and the current match status is 'tagging'.
@@ -2007,7 +2060,13 @@ export async function abandonPass(
     if (pass.user_id !== userId) return { status: 403, error: "forbidden", error_ar: "إلغاء الوسم متاح لمالكه فقط" };
     if (pass.status !== "open") return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق بالفعل" };
 
-    await c.query("UPDATE tagging_pass SET status = 'abandoned', abandon_reason = $1 WHERE id = $2 AND club_id = $3", [body.reason, body.pass_id, clubId]);
+    const upd = await c.query(
+      "UPDATE tagging_pass SET status = 'abandoned', abandon_reason = $1 WHERE id = $2 AND club_id = $3 AND status = 'open' RETURNING id",
+      [body.reason, body.pass_id, clubId]
+    );
+    if (upd.rowCount === 0) {
+      return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق بالفعل" };
+    }
 
     await auditLog(c, userId, clubId, "PASS_ABANDON", "tagging_pass", body.pass_id);
     return { status: 200, data: { success: true, pass_id: body.pass_id, status: "abandoned" } };

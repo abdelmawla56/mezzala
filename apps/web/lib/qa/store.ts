@@ -878,6 +878,7 @@ export async function checkContent(
     shirt?: number;
     qualifiers?: Record<string, any>;
     participants?: Record<string, any>;
+    media_asset_id?: number | null;
   }
 ): Promise<Array<{ code: string; message: string; message_ar: string }>> {
   const problems: Array<{ code: string; message: string; message_ar: string }> = [];
@@ -895,13 +896,19 @@ export async function checkContent(
     }
   }
 
-  // 1. Capture after video end
-  const mediaRes = await c.query(
-    `SELECT duration_ms FROM media_asset
-      WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') AND duration_ms IS NOT NULL
-      ORDER BY id ASC LIMIT 1`,
-    [matchId, clubId]
-  );
+  // 1. Capture after video end (use pass/revision's own media_asset_id when available)
+  const mediaRes = content.media_asset_id
+    ? await c.query(
+        `SELECT duration_ms FROM media_asset
+          WHERE id = $1 AND club_id = $2 AND duration_ms IS NOT NULL`,
+        [content.media_asset_id, clubId]
+      )
+    : await c.query(
+        `SELECT duration_ms FROM media_asset
+          WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') AND duration_ms IS NOT NULL
+          ORDER BY id ASC LIMIT 1`,
+        [matchId, clubId]
+      );
   if (mediaRes.rows.length > 0) {
     const dur = Number(mediaRes.rows[0].duration_ms);
     if (content.video_ms > dur || (content.video_end_ms != null && content.video_end_ms > dur)) {
@@ -913,11 +920,13 @@ export async function checkContent(
     }
   }
 
-  // 2. Inside exclusion
+  // 2. Inside exclusion (latest sync_set only)
   const exclRes = await c.query(
     `SELECT 1 FROM media_exclusion me
-       JOIN sync_set ss ON ss.id = me.sync_set_id
-      WHERE ss.match_id = $1 AND me.club_id = $2
+      WHERE me.sync_set_id = (
+              SELECT id FROM sync_set WHERE match_id = $1 AND club_id = $2 ORDER BY version DESC LIMIT 1
+            )
+        AND me.club_id = $2
         AND $3 >= me.start_video_ms AND $3 <= me.end_video_ms
       LIMIT 1`,
     [matchId, clubId, content.video_ms]
@@ -1136,6 +1145,22 @@ async function loadAndCheckReviewTarget(
     };
   }
 
+  // Lock match row and block outcome-changing QA writes (decide / correct) once signed
+  await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2 FOR UPDATE`, [ann.match_id, clubId]);
+  const signRes = await c.query(
+    `SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+    [ann.match_id, clubId]
+  );
+  if (signRes.rows[0]?.action === "sign") {
+    return {
+      error: {
+        status: 409,
+        error: "match_signed",
+        error_ar: "المباراة موقعة ومغلقة",
+      },
+    };
+  }
+
   return { ann, rev };
 }
 
@@ -1308,6 +1333,7 @@ export async function postQaCorrect(
       shirt: body.shirt,
       qualifiers: nextQualifiers,
       participants: nextParticipants,
+      media_asset_id: rev.media_asset_id,
     });
     if (problems.length > 0) {
       return {
@@ -1321,12 +1347,38 @@ export async function postQaCorrect(
     const anchorsRes = await c.query(
       `SELECT sa.period, sa.kind, sa.video_ms, sa.period_ms
          FROM sync_anchor sa
-         JOIN sync_set ss ON ss.id = sa.sync_set_id
-        WHERE ss.match_id = $1 AND ss.club_id = $2
-        ORDER BY sa.period, sa.video_ms ASC`,
+        WHERE sa.sync_set_id = (
+                SELECT id FROM sync_set WHERE match_id = $1 AND club_id = $2 ORDER BY version DESC LIMIT 1
+              )
+          AND sa.club_id = $2
+        ORDER BY sa.video_ms ASC, sa.period ASC`,
       [ann.match_id, clubId]
     );
     const derivedPeriodMs = derive(nextVideoMs, anchorsRes.rows);
+    let derivedPeriod: number | null = rev.period !== null ? Number(rev.period) : null;
+    if (derivedPeriodMs !== null && anchorsRes.rows.length > 0) {
+      let activeAnchor: any = null;
+      for (const a of anchorsRes.rows) {
+        if (Number(a.video_ms) <= nextVideoMs) {
+          activeAnchor = a;
+        }
+      }
+      if (activeAnchor) {
+        derivedPeriod = Number(activeAnchor.period);
+      }
+    }
+    if (
+      rev.period !== null &&
+      rev.period !== undefined &&
+      derivedPeriod !== null &&
+      derivedPeriod !== Number(rev.period)
+    ) {
+      return {
+        status: 400,
+        error: "cross_period_correction",
+        error_ar: "لا يمكن نقل الحدث إلى شوط آخر أثناء التصحيح",
+      };
+    }
 
     const newRevRes = await c.query(
       `INSERT INTO annotation_revision
@@ -1525,9 +1577,17 @@ export async function postQaCountingAssign(
   }
 
   return withTenant(pool, clubId, async (c) => {
-    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [matchId, clubId]);
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2 FOR UPDATE`, [matchId, clubId]);
     if (mRes.rows.length === 0) {
       return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    const signRes = await c.query(
+      `SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+      [matchId, clubId]
+    );
+    if (signRes.rows[0]?.action === "sign") {
+      return { status: 409, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
     }
 
     const pRes = await c.query(`SELECT id, match_id, status FROM tagging_pass WHERE id = $1 AND club_id = $2`, [passId, clubId]);
@@ -1599,9 +1659,17 @@ export async function postQaAgreement(
   }
 
   return withTenant(pool, clubId, async (c) => {
-    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`, [matchId, clubId]);
+    const mRes = await c.query(`SELECT id FROM tg_match WHERE id = $1 AND club_id = $2 FOR UPDATE`, [matchId, clubId]);
     if (mRes.rows.length === 0) {
       return { status: 404, error: "not_found", error_ar: "المباراة غير موجودة" };
+    }
+
+    const signRes = await c.query(
+      `SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+      [matchId, clubId]
+    );
+    if (signRes.rows[0]?.action === "sign") {
+      return { status: 409, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
     }
 
     const pRes = await c.query(
