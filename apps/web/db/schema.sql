@@ -1,5 +1,6 @@
 -- ============================================================
 -- apps/web/db/schema.sql
+-- REFERENCE-ONLY SNAPSHOT (canonical schema is managed via infra/db/migrations/*.sql).
 -- MEZZALA Tagging Data Model (from Developer Pack §3, db/schema.sql:173-344)
 -- 44 tables + v_annotation_current view + legacy tables.
 -- ============================================================
@@ -629,7 +630,7 @@ CREATE TABLE IF NOT EXISTS playlist_comment (
 );
 
 -- ── View: v_annotation_current ──────────────────────────────
-CREATE OR REPLACE VIEW v_annotation_current AS
+CREATE OR REPLACE VIEW v_annotation_current WITH (security_invoker = true) AS
 SELECT DISTINCT ON (ar.annotation_id)
        ar.*,
        a.club_id AS tenant_club_id,

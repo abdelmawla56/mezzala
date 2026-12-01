@@ -37,12 +37,39 @@ SELECT mz_harden_privileges();
 
 -- migrate:down
 DO $$
+DECLARE
+  v_cnt bigint;
 BEGIN
+  SELECT (SELECT count(*) FROM audit_log)
+       + (SELECT count(*) FROM squad_member)
+       + (SELECT count(*) FROM tg_invite)
+    INTO v_cnt;
+  IF v_cnt > 0 THEN
+    RAISE EXCEPTION 'Refusing 0009 down-migration: % tenant-scoped rows exist in audit_log/squad_member/tg_invite', v_cnt;
+  END IF;
+
   IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'audit_log') THEN
     DROP POLICY IF EXISTS mz_tenant_insert ON audit_log;
     DROP POLICY IF EXISTS mz_tenant_select ON audit_log;
+    DROP POLICY IF EXISTS mz_owner ON audit_log;
     ALTER TABLE audit_log NO FORCE ROW LEVEL SECURITY;
     ALTER TABLE audit_log DISABLE ROW LEVEL SECURITY;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'squad_member') THEN
+    DROP POLICY IF EXISTS mz_tenant ON squad_member;
+    DROP POLICY IF EXISTS mz_owner ON squad_member;
+    DROP TRIGGER IF EXISTS mz_fill_club ON squad_member;
+    ALTER TABLE squad_member NO FORCE ROW LEVEL SECURITY;
+    ALTER TABLE squad_member DISABLE ROW LEVEL SECURITY;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'tg_invite') THEN
+    DROP POLICY IF EXISTS mz_tenant ON tg_invite;
+    DROP POLICY IF EXISTS mz_owner ON tg_invite;
+    DROP TRIGGER IF EXISTS mz_fill_club ON tg_invite;
+    ALTER TABLE tg_invite NO FORCE ROW LEVEL SECURITY;
+    ALTER TABLE tg_invite DISABLE ROW LEVEL SECURITY;
   END IF;
 END $$;
 DELETE FROM mz_tenant_tables WHERE table_name IN ('squad_member', 'tg_invite');

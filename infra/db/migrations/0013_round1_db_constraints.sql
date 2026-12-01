@@ -78,6 +78,24 @@ SELECT mz_harden_privileges();
 SELECT mz_harden_views();
 
 -- migrate:down
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM tagger_profile) THEN
+    RAISE EXCEPTION 'Refusing 0013 down-migration: tagger_profile has rows whose club_id would be discarded';
+  END IF;
+  IF EXISTS (
+    SELECT client_op_id FROM annotation GROUP BY client_op_id HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION 'Refusing 0013 down-migration: annotation has cross-tenant client_op_id duplicates';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = 'tagger_profile') THEN
+    DROP POLICY IF EXISTS mz_tenant ON tagger_profile;
+    DROP POLICY IF EXISTS mz_owner ON tagger_profile;
+    DROP TRIGGER IF EXISTS mz_fill_club ON tagger_profile;
+    ALTER TABLE tagger_profile NO FORCE ROW LEVEL SECURITY;
+    ALTER TABLE tagger_profile DISABLE ROW LEVEL SECURITY;
+  END IF;
+END $$;
 ALTER TABLE event_snapshot DROP CONSTRAINT IF EXISTS event_snapshot_club_match_fk;
 ALTER TABLE match_signoff DROP CONSTRAINT IF EXISTS match_signoff_club_match_fk;
 ALTER TABLE tg_match_status DROP CONSTRAINT IF EXISTS tg_match_status_club_match_fk;
