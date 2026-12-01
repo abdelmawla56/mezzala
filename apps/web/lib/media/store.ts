@@ -591,6 +591,9 @@ export async function startMediaUpload(
     }
 
     // 4. Insert media_asset row to allocate asset_id
+    if (typeof body.filename !== "string" || !body.filename.trim() || (body.ext !== undefined && typeof body.ext !== "string")) {
+      return { status: 400, error: "invalid_request", error_ar: "اسم الملف والامتداد يجب أن يكونا نصاً صالحاً" };
+    }
     const extRaw = body.ext || (body.filename.includes(".") ? body.filename.slice(body.filename.lastIndexOf(".")) : ".mp4");
     const ext = extRaw.startsWith(".") ? extRaw : `.${extRaw}`;
 

@@ -173,6 +173,7 @@ describe("Round 2: CodeRabbit [R2] Validation & Logic Hardening", () => {
       await ownerPool.query("DELETE FROM rights_record WHERE match_id = $1", [matchId]);
       await ownerPool.query("DELETE FROM tg_match_status WHERE match_id = $1", [matchId]);
       await ownerPool.query("DELETE FROM tg_match WHERE id = $1", [matchId]);
+      await ownerPool.query("DELETE FROM audit_log WHERE action IN ('ANNOTATE', 'REVISE', 'LINEUP_SAVE', 'TEMPLATE_SAVE')");
       await ownerPool.query("DELETE FROM tg_team WHERE id IN ($1, $2)", [teamAId, teamBId]);
       await ownerPool.query("SET session_replication_role = DEFAULT;");
     } finally {

@@ -47,6 +47,13 @@ import {
 // Standard read roles per Pack §4.1: annotator, qa_lead, analyst, admin
 const READ_ROLES: Role[] = ["annotator", "qa_lead", "analyst", "admin"];
 
+function parsePositiveInt(raw: string | null): number | null {
+  if (!raw || !/^[1-9]\d*$/.test(raw)) return null;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n > 2147483647) return null;
+  return n;
+}
+
 export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
   if (!op) {
     return apiError("missing_op", 400);
@@ -69,9 +76,8 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
       if (!READ_ROLES.includes(user.role)) {
         return apiError("forbidden", 403);
       }
-      const rawId = searchParams.get("id");
-      const id = parseInt(rawId || "", 10);
-      if (!id || isNaN(id)) {
+      const id = parsePositiveInt(searchParams.get("id"));
+      if (!id) {
         return apiError("invalid_request", 400, "معرف المباراة مطلوب");
       }
       const res = await getMatchDetail(club, id, user.id);
@@ -109,9 +115,8 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
       if (!READ_ROLES.includes(user.role)) {
         return apiError("forbidden", 403);
       }
-      const rawId = searchParams.get("id");
-      const id = parseInt(rawId || "", 10);
-      if (!id || isNaN(id)) {
+      const id = parsePositiveInt(searchParams.get("id"));
+      if (!id) {
         return apiError("invalid_request", 400, "معرف الوسم مطلوب");
       }
       const res = await getPass(club, id, user.id, user.role);
@@ -127,9 +132,8 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
       if (!READ_ROLES.includes(user.role)) {
         return apiError("forbidden", 403);
       }
-      const rawMatchId = searchParams.get("match");
-      const matchId = parseInt(rawMatchId || "", 10);
-      if (!matchId || isNaN(matchId)) {
+      const matchId = parsePositiveInt(searchParams.get("match"));
+      if (!matchId) {
         return apiError("invalid_request", 400, "معرف المباراة مطلوب");
       }
       const res = await getAnnotations(club, matchId, user.id, user.role);
@@ -145,9 +149,8 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
       if (!READ_ROLES.includes(user.role)) {
         return apiError("forbidden", 403);
       }
-      const rawAnnId = searchParams.get("ann");
-      const annId = parseInt(rawAnnId || "", 10);
-      if (!annId || isNaN(annId)) {
+      const annId = parsePositiveInt(searchParams.get("ann"));
+      if (!annId) {
         return apiError("invalid_request", 400, "معرف الحدث مطلوب");
       }
       const res = await getAnnotationHistory(club, annId, user.id, user.role);
@@ -160,9 +163,8 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
     // 8. model_rows&pass=: Model proposals for a non-blind pass; sets saw_model_output
     // Pack §4.1: Allowed roles: pass owner only. Refuses blind passes
     case "model_rows": {
-      const rawPassId = searchParams.get("pass");
-      const passId = parseInt(rawPassId || "", 10);
-      if (!passId || isNaN(passId)) {
+      const passId = parsePositiveInt(searchParams.get("pass"));
+      if (!passId) {
         return apiError("invalid_request", 400, "معرف الوسم مطلوب");
       }
       const res = await getModelRows(club, passId, user.id);

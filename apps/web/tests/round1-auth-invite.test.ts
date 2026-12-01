@@ -40,7 +40,8 @@ describe("Round 1a: Auth & Invite Security Findings", () => {
       await ownerPool.query("SET session_replication_role = replica;");
       await ownerPool.query("DELETE FROM sessions WHERE token_hash = ANY($1::text[])", [createdSessionHashes]);
       await ownerPool.query("DELETE FROM tg_invite WHERE email LIKE 'r1_invite_%'");
-      await ownerPool.query("DELETE FROM login_lockout");
+      await ownerPool.query("DELETE FROM login_lockout WHERE email LIKE 'ip_rl_%' OR email IN ('qalead@mezzala.test', 'admin@mezzala.test')");
+      await ownerPool.query("DELETE FROM audit_log WHERE action IN ('LOGIN', 'LOGIN_FAILED', 'INVITE_CREATE')");
       await ownerPool.query("SET session_replication_role = DEFAULT;");
     } finally {
       await ownerPool.end();

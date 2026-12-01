@@ -5,7 +5,7 @@
  */
 
 import { createHash } from "node:crypto";
-import pool from "../db.ts";
+import pool, { ensureRuntimeRoleGuard } from "../db.ts";
 import { withTenant, tenantFor as tenantForFn, CLUBS, TEST_TENANT_ROLES, type ClubId } from "../db/with-tenant.ts";
 
 export { withTenant, CLUBS, TEST_TENANT_ROLES, type ClubId };
@@ -80,13 +80,16 @@ export function apiError(
 }
 
 export function apiResponse(data: any, status = 200, headers: HeadersInit = {}): Response {
+  const normalized = new Headers(headers);
+  if (!normalized.has("Cache-Control")) {
+    normalized.set("Cache-Control", "private, no-store");
+  }
+  if (!normalized.has("Content-Type")) {
+    normalized.set("Content-Type", "application/json");
+  }
   return Response.json(data, {
     status,
-    headers: {
-      "Cache-Control": "private, no-store",
-      "Content-Type": "application/json",
-      ...headers,
-    },
+    headers: normalized,
   });
 }
 
@@ -135,6 +138,7 @@ export async function who(req: Request): Promise<UserSession | null> {
   const tokenHash = createHash("sha256").update(rawToken).digest("hex");
 
   try {
+    await ensureRuntimeRoleGuard(pool);
     const res = await pool.query(
       `SELECT u.id, u.email, u.role, u.name, u.name_ar, s.expires_at
          FROM sessions s

@@ -139,6 +139,8 @@ describe("Round 1d: Blind Review & Review Integrity", () => {
       await ownerPool.query("DELETE FROM sync_set WHERE match_id = $1", [matchId]);
       await ownerPool.query("DELETE FROM media_asset WHERE match_id = $1", [matchId]);
       await ownerPool.query("DELETE FROM rights_record WHERE id = $1", [rightsId]);
+      await ownerPool.query("DELETE FROM match_signoff WHERE match_id = $1", [matchId]);
+      await ownerPool.query("DELETE FROM audit_log WHERE action IN ('ANNOTATE', 'REVISE', 'QA_SIGN')");
       await ownerPool.query("DELETE FROM tg_match WHERE id = $1", [matchId]);
       await ownerPool.query("DELETE FROM tg_team WHERE code IN ('R1DH', 'R1DA')");
       await ownerPool.query("SET session_replication_role = DEFAULT;");

@@ -59,8 +59,13 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
         return apiError("forbidden", 403);
       }
       const assetId = Number(searchParams.get("asset_id") || searchParams.get("id"));
-      const startPart = Number(searchParams.get("start_part") || 1);
-      const endPart = Number(searchParams.get("end_part") || startPart);
+      const rawStartParam = searchParams.get("start_part");
+      const rawEndParam = searchParams.get("end_part");
+      if (rawStartParam === "" || rawEndParam === "") {
+        return apiError("invalid_part_range", 400, "نطاق الأجزاء غير صالح");
+      }
+      const startPart = rawStartParam === null ? 1 : Number(rawStartParam);
+      const endPart = rawEndParam === null ? startPart : Number(rawEndParam);
       const expParam = searchParams.get("expires_in");
       const expiresIn = expParam !== null ? Number(expParam) : MAX_PART_EXPIRES_S;
       result = await getMediaParts(club, assetId, startPart, endPart, expiresIn);

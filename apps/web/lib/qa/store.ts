@@ -183,21 +183,18 @@ export async function getQaQueue(
     };
 
     const rows = res.rows;
-    // Precompute potential duplicates (same term_code + side within 1500ms across distinct annotations)
+    // Precompute potential duplicates in O(n) (same term_code + side within 1500ms across distinct annotations)
     const duplicateAnnotationIds = new Set<number>();
-    for (let i = 0; i < rows.length; i++) {
-      for (let j = i + 1; j < rows.length; j++) {
-        if (Number(rows[j].video_ms) - Number(rows[i].video_ms) > 1500) break;
-        if (
-          rows[i].annotation_id !== rows[j].annotation_id &&
-          rows[i].term_code === rows[j].term_code &&
-          rows[i].side === rows[j].side &&
-          Math.abs(Number(rows[i].video_ms) - Number(rows[j].video_ms)) <= 1500
-        ) {
-          duplicateAnnotationIds.add(rows[i].annotation_id);
-          duplicateAnnotationIds.add(rows[j].annotation_id);
-        }
+    const prevByGroup = new Map<string, { annotation_id: number; video_ms: number }>();
+    for (const row of rows) {
+      const key = `${row.term_code}\0${row.side}`;
+      const vm = Number(row.video_ms);
+      const prev = prevByGroup.get(key);
+      if (prev && prev.annotation_id !== row.annotation_id && Math.abs(vm - prev.video_ms) <= 1500) {
+        duplicateAnnotationIds.add(prev.annotation_id);
+        duplicateAnnotationIds.add(row.annotation_id);
       }
+      prevByGroup.set(key, { annotation_id: row.annotation_id, video_ms: vm });
     }
 
     for (const row of rows) {
@@ -940,7 +937,15 @@ export async function checkContent(
   }
 
   // 3. Player in lineup & on pitch (if player_key / shirt / participants.actor specified)
-  const playerKey = content.player_key || (content.participants?.actor ? String(content.participants.actor) : undefined);
+  const actorFromParticipants = content.participants?.actor ? String(content.participants.actor) : undefined;
+  if (content.player_key && actorFromParticipants && String(content.player_key) !== actorFromParticipants) {
+    problems.push({
+      code: "actor_mismatch",
+      message: "player_key disagrees with participants.actor",
+      message_ar: "معرف اللاعب لا يطابق المنفذ في المشاركين",
+    });
+  }
+  const playerKey = actorFromParticipants || content.player_key;
   const shirt = content.shirt;
   if (playerKey || shirt !== undefined) {
     let lq = `SELECT * FROM tg_lineup
@@ -2045,10 +2050,10 @@ export async function postQaPolicyPropose(
   if (!["qa_lead", "admin"].includes(userRole)) {
     return { status: 403, error: "forbidden", error_ar: "اقتراح سياسة العينة متاح لقائد الجودة والمدير فقط" };
   }
-  const rate = Number(body.rate);
-  if (!Number.isFinite(rate) || rate < 0 || rate > 1) {
+  if (typeof body.rate !== "number" || !Number.isFinite(body.rate) || body.rate < 0 || body.rate > 1) {
     return { status: 400, error: "invalid_rate", error_ar: "نسبة العينة يجب أن تكون بين 0 و 1" };
   }
+  const rate = body.rate;
   const policyKind = body.kind ? String(body.kind).trim() : "all";
   if (!policyKind) {
     return { status: 400, error: "invalid_kind", error_ar: "نوع السياسة غير صالح" };

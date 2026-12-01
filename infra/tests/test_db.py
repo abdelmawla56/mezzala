@@ -86,10 +86,15 @@ def test_worker_boundaries(scratch):
 
 
 def test_jobs_are_tenant_scoped_for_app_global_for_worker(scratch):
+    inserted_ids = []
     with psycopg.connect(scratch["app"]) as a:
         for club in ("GCLUB", "TEST-000"):
             as_tenant(a, club)
-            a.execute("INSERT INTO media_job (club_id, kind, asset_ref, idempotency_key) VALUES (%s,'probe','1','k1')", [club])
+            row = a.execute(
+                "INSERT INTO media_job (club_id, kind, asset_ref, idempotency_key) VALUES (%s,'probe','1','k1') RETURNING id",
+                [club],
+            ).fetchone()
+            inserted_ids.append(row[0])
             a.commit()
         as_tenant(a, "GCLUB")
         assert count(a, "media_job") == 1
@@ -104,13 +109,14 @@ def test_jobs_are_tenant_scoped_for_app_global_for_worker(scratch):
             as_tenant(a, "GCLUB")
             a.execute("INSERT INTO media_derivative (club_id, job_id, asset_ref, kind, storage_key) VALUES ('GCLUB',1,'1','proxy','k')")
     with psycopg.connect(scratch["worker"]) as w:
-        assert w.execute("SELECT count(*) FROM media_job").fetchone()[0] >= 2     # no tenant set, still sees both
-        w.execute("DELETE FROM media_job WHERE false") if False else None
+        visible_ids = {r[0] for r in w.execute("SELECT id FROM media_job").fetchall()}
+        assert set(inserted_ids).issubset(visible_ids)                  # no tenant set, still sees both inserted jobs
 
 
 def test_migrations_roll_back_and_reapply(scratch):
-    n_files = len(list(scratch["mdir"].glob("*.sql")))
-    for _ in range(n_files - 2):                       # roll back everything above 0002 (0001 is the baseline stand-in)
+    with psycopg.connect(scratch["url"]) as c:
+        applied = c.execute("SELECT count(*) FROM schema_migrations").fetchone()[0]
+    for _ in range(applied - 2):                       # roll back everything above 0002 (0001 is the baseline stand-in)
         dbmate(scratch["url"], scratch["mdir"], "rollback")
     with psycopg.connect(scratch["url"]) as c:
         assert c.execute("SELECT to_regclass('media_job')").fetchone()[0] is None

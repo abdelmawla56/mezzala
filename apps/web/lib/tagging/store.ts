@@ -13,6 +13,7 @@ import pool from "../db.ts";
 import { withTenant, type ClubId } from "../db/with-tenant.ts";
 import { ROLES, type Role } from "../tg/core.ts";
 import { derive } from "./time.ts";
+import { toCanon, COORDS_VERSION, type AttackDirection } from "./coords.ts";
 import { ingestJobResultsForMatch } from "../media/store.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -88,7 +89,7 @@ export async function getMatches(clubId: ClubId, userId: number, userRole: Role)
               EXISTS(SELECT 1 FROM tg_minors tm WHERE tm.match_id = m.id AND tm.club_id = $1) AS minors_declared,
               (SELECT count(*)::int FROM tagging_pass tp WHERE tp.match_id = m.id AND tp.club_id = $1) AS pass_count,
               (SELECT count(*)::int FROM annotation a WHERE a.match_id = m.id AND a.club_id = $1) AS qa_queue_size,
-              EXISTS(SELECT 1 FROM match_signoff ms WHERE ms.match_id = m.id AND ms.club_id = $1) AS signed,
+              ((SELECT ms.action FROM match_signoff ms WHERE ms.match_id = m.id AND ms.club_id = $1 ORDER BY ms.id DESC LIMIT 1) = 'sign') AS signed,
               EXISTS(SELECT 1 FROM tg_assignment ta WHERE ta.match_id = m.id AND ta.user_id = $2 AND ta.club_id = $1) AS assigned_to_me
          FROM tg_match m
          LEFT JOIN tg_team ht ON ht.id = m.home_team_id
@@ -635,7 +636,7 @@ export async function getProgress(clubId: ClubId) {
               EXISTS(SELECT 1 FROM tg_minors tm WHERE tm.match_id = m.id AND tm.club_id = $1) AS minors_declared,
               (SELECT count(*)::int FROM tagging_pass tp WHERE tp.match_id = m.id AND tp.club_id = $1 AND tp.status = 'open') AS open_passes,
               (SELECT count(*)::int FROM tagging_pass tp WHERE tp.match_id = m.id AND tp.club_id = $1 AND tp.status = 'submitted') AS submitted_passes,
-              EXISTS(SELECT 1 FROM match_signoff ms WHERE ms.match_id = m.id AND ms.club_id = $1) AS is_signed
+              ((SELECT ms.action FROM match_signoff ms WHERE ms.match_id = m.id AND ms.club_id = $1 ORDER BY ms.id DESC LIMIT 1) = 'sign') AS is_signed
          FROM tg_match m
         WHERE m.club_id = $1
         ORDER BY m.match_date DESC NULLS LAST, m.id DESC`,
@@ -1244,10 +1245,10 @@ export async function openPass(
 
     // 2. Match not signed (Pack §2.3)
     const signCheck = await c.query(
-      "SELECT 1 FROM match_signoff WHERE match_id = $1 AND club_id = $2 AND action = 'sign'",
+      "SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1",
       [body.match_id, clubId]
     );
-    if (signCheck.rows.length > 0) {
+    if (signCheck.rows[0]?.action === "sign") {
       return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
     }
 
@@ -1458,10 +1459,10 @@ export async function annotate(
 
     // 3. Match not signed (checked before pass status: a signed match blocks annotation regardless)
     const signCheck = await c.query(
-      "SELECT 1 FROM match_signoff WHERE match_id = $1 AND club_id = $2 AND action = 'sign'",
+      "SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1",
       [pass.match_id, clubId]
     );
-    if (signCheck.rows.length > 0) {
+    if (signCheck.rows[0]?.action === "sign") {
       return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
     }
 
@@ -1678,12 +1679,19 @@ export async function annotate(
       const ex = await c.query(
         `SELECT a.id, a.client_op_id, a.match_id, a.pass_id, ar.id AS revision_id, ar.rev, ar.term_code, ar.video_ms, ar.period_ms, ar.state
            FROM annotation a
-           JOIN annotation_revision ar ON ar.annotation_id = a.id
+           LEFT JOIN annotation_revision ar ON ar.annotation_id = a.id
           WHERE a.client_op_id = $1 AND a.club_id = $2
-          ORDER BY ar.rev DESC LIMIT 1`,
+          ORDER BY ar.rev DESC NULLS LAST LIMIT 1`,
         [body.client_op_id, clubId]
       );
       if (ex.rows.length > 0) {
+        if (Number(ex.rows[0].pass_id) !== Number(pass.id)) {
+          return {
+            status: 409,
+            error: "client_op_id_conflict",
+            error_ar: "معرف العملية مستخدم في وسم آخر",
+          };
+        }
         return {
           status: 200,
           data: {
@@ -1691,13 +1699,42 @@ export async function annotate(
             idempotent: true,
             annotation_id: ex.rows[0].id,
             revision_id: ex.rows[0].revision_id,
-            period_ms: Number(ex.rows[0].period_ms),
+            period_ms: ex.rows[0].period_ms !== null ? Number(ex.rows[0].period_ms) : null,
           },
         };
       }
       return { status: 500, error: "concurrent_insert_failed", error_ar: "فشل الإدراج المتزامن" };
     }
     annId = annRes.rows[0].id;
+
+    // D-32: If coordinates were submitted in diagram frame, recompute canonical coords from tg_direction
+    let canonX = body.x ?? null;
+    let canonY = body.y ?? null;
+    let canonEndX = body.end_x ?? null;
+    let canonEndY = body.end_y ?? null;
+    const contextOut: Record<string, any> = { ...(body.context || {}) };
+    if (contextOut.entry_frame === "diagram" && (canonX !== null || canonEndX !== null)) {
+      const dirRes = await c.query(
+        `SELECT attack_dir FROM tg_direction
+          WHERE club_id = $1 AND match_id = $2 AND period = $3
+          ORDER BY id DESC LIMIT 1`,
+        [clubId, pass.match_id, activePeriod]
+      );
+      const attackDir: AttackDirection =
+        dirRes.rows[0]?.attack_dir === "right_to_left" ? "right_to_left" : "left_to_right";
+      if (canonX !== null && canonY !== null) {
+        const pt = toCanon(Number(canonX), Number(canonY), attackDir, body.side);
+        canonX = pt.x;
+        canonY = pt.y;
+      }
+      if (canonEndX !== null && canonEndY !== null) {
+        const endPt = toCanon(Number(canonEndX), Number(canonEndY), attackDir, body.side);
+        canonEndX = endPt.x;
+        canonEndY = endPt.y;
+      }
+      contextOut.coords_version = COORDS_VERSION;
+      contextOut.attack_dir = attackDir;
+    }
 
     // Append-only INSERT into annotation_revision
     const revRes = await c.query(
@@ -1718,12 +1755,12 @@ export async function annotate(
         JSON.stringify(qualifiersOut),
         JSON.stringify(participantsOut),
         JSON.stringify(body.links || []),
-        JSON.stringify(body.context || {}),
+        JSON.stringify(contextOut),
         body.location_state || "entered",
-        body.x ?? null,
-        body.y ?? null,
-        body.end_x ?? null,
-        body.end_y ?? null,
+        canonX,
+        canonY,
+        canonEndX,
+        canonEndY,
         body.note || null,
         userId,
       ]
@@ -1790,10 +1827,10 @@ export async function reviseAnnotation(
       return { status: 403, error: "forbidden", error_ar: "المراجعة متاحة فقط لمالك الوسم" };
     }
     const signCheck = await c.query(
-      "SELECT 1 FROM match_signoff WHERE match_id = $1 AND club_id = $2 AND action = 'sign' LIMIT 1",
+      "SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1",
       [ann.match_id, clubId]
     );
-    if (signCheck.rows.length > 0) {
+    if (signCheck.rows[0]?.action === "sign") {
       return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
     }
     if (ann.pass_status !== "open") {

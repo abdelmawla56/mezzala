@@ -1,20 +1,6 @@
 // apps/web/app/api/auth/login/route.ts
 import { signIn } from "../../../../lib/auth.ts";
-import { apiError, apiResponse } from "../../../../lib/tg/core.ts";
-
-function isValidOrigin(req: Request): boolean {
-  const origin = req.headers.get("origin");
-  if (!origin) return true;
-
-  const allowedOrigin = process.env.WEB_ORIGIN || "http://localhost:3600";
-  try {
-    const originUrl = new URL(origin);
-    const allowedUrl = new URL(allowedOrigin);
-    if (originUrl.origin === allowedUrl.origin) return true;
-  } catch {}
-
-  return false;
-}
+import { apiError, apiResponse, isValidOrigin } from "../../../../lib/tg/core.ts";
 
 function extractClientIp(req: Request): string | null {
   if (process.env.TRUST_PROXY === "true") {
@@ -64,7 +50,13 @@ export async function POST(req: Request) {
 
   const ip = extractClientIp(req);
 
-  const result = await signIn(email, password, ip);
+  let result;
+  try {
+    result = await signIn(email, password, ip);
+  } catch (err: any) {
+    console.error("Unhandled signIn error:", err?.message);
+    return apiError("service_unavailable", 503, "الخدمة غير متاحة مؤقتاً");
+  }
   if (!result.success || !result.token) {
     return apiError(result.error || "invalid_credentials", result.status || 401);
   }

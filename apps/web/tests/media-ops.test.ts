@@ -38,6 +38,7 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
 
   let gclubMatchId: number;
   let test000MatchId: number;
+  const extraMatchIds: number[] = [];
   let test000AssetId: number;
   let validRightsId: number;
   let wrongPurposeRightsId: number;
@@ -131,12 +132,13 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
       }
     }
 
-    const matchIds = [gclubMatchId, test000MatchId].filter((id) => Number.isFinite(id));
+    const matchIds = [gclubMatchId, test000MatchId, ...extraMatchIds].filter((id) => Number.isFinite(id));
     if (process.env.DATABASE_URL_OWNER) {
       const owner = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 1 });
       try {
         await owner.query("SET session_replication_role = replica;");
         if (matchIds.length > 0) {
+          await owner.query("DELETE FROM audit_log WHERE entity = 'media_asset' AND entity_id IN (SELECT id::text FROM media_asset WHERE match_id = ANY($1::int[]))", [matchIds]);
           await owner.query("DELETE FROM annotation_revision WHERE annotation_id IN (SELECT id FROM annotation WHERE match_id = ANY($1::int[]))", [matchIds]);
           await owner.query("DELETE FROM annotation WHERE match_id = ANY($1::int[])", [matchIds]);
           await owner.query("DELETE FROM tagging_pass WHERE match_id = ANY($1::int[])", [matchIds]);
@@ -473,6 +475,7 @@ describe("Phase 5: /api/media Specification & Refusals (Pack §4.4)", () => {
          VALUES ('GCLUB', 'MEDIA_LINK_ONLY_MATCH', '2026-11-27', 'Link Cup') RETURNING id`
       );
       linkMatchId = m.rows[0].id;
+      extraMatchIds.push(linkMatchId);
       await c.query(`INSERT INTO tg_minors (club_id, match_id, side, status) VALUES ('GCLUB', $1, 'own', 'none'), ('GCLUB', $1, 'opp', 'none')`, [linkMatchId]);
       await c.query(`INSERT INTO tg_lineup (club_id, match_id, side, version, shirt, label, player_key, starter) VALUES ('GCLUB', $1, 'own', 1, 1, 'GK', 'GK_1', true)`, [linkMatchId]);
     });

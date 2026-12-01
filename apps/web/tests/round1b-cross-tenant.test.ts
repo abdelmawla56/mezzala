@@ -101,6 +101,7 @@ describe("Round 1b: Cross-tenant & DB Constraints", () => {
       await ownerPool.query("DELETE FROM tagging_pass WHERE id IN ($1, $2)", [gclubPassId, testPassId]);
       await ownerPool.query("DELETE FROM sync_set WHERE match_id IN ($1, $2)", [gclubMatchId, testMatchId]);
       await ownerPool.query("DELETE FROM tg_match WHERE id IN ($1, $2, $3)", [gclubMatchId, gclubMatch2Id, testMatchId]);
+      await ownerPool.query("DELETE FROM audit_log WHERE action IN ('ANNOTATE', 'PROFILE_NOTE', 'MEDIA_START')");
       await ownerPool.query("DELETE FROM tg_team WHERE name LIKE 'R1b %'");
       await ownerPool.query("SET session_replication_role = DEFAULT;");
     } finally {

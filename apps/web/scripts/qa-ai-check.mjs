@@ -109,7 +109,13 @@ async function run() {
     }
     console.log("   [PASS] QA Lead POST /api/qa op=run -> 501 not_implemented");
 
-    // 6. AI Tagging in club tenant without vendor -> 409 no_vendor
+    // 6. AI Tagging anonymous -> 401, authenticated without vendor -> 409 no_vendor
+    const anonAi = await fetch(`${BASE_URL}/api/ai-tagging?op=run`);
+    if (anonAi.status !== 401) {
+      throw new Error(`Anonymous GET /api/ai-tagging returned ${anonAi.status}, expected 401`);
+    }
+    console.log("   [PASS] Anonymous GET /api/ai-tagging?op=run -> 401 Unauthorized");
+
     const aiGet = await fetch(`${BASE_URL}/api/ai-tagging?op=run`, {
       headers: { Cookie: qaCookie },
     });
