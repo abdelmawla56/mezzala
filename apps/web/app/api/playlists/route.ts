@@ -1,30 +1,25 @@
 // apps/web/app/api/playlists/route.ts
-import pool from "../../../lib/db.ts";
-import { withTenant } from "../../../lib/db/with-tenant.ts";
-import { getAuthContext } from "../../../lib/auth.ts";
+/**
+ * /api/playlists
+ * Implements Pack §4.4: Playlists, Clips, Items, Sharing.
+ */
 
-export async function GET(req: Request) {
-  try {
-    const { clubId } = await getAuthContext(req);
+import { wrapRoute, apiResponse, apiError } from "../../../lib/tg/core.ts";
 
-    const rows = await withTenant(pool, clubId, async (c) => {
-      const { rows } = await c.query(
-        `SELECT id, club_id, name, created_at
-           FROM playlist
-          WHERE club_id = $1
-          ORDER BY created_at DESC`,
-        [clubId]
-      );
-      return rows;
-    });
-
-    return Response.json({ rows });
-  } catch (err: any) {
-    const status = err.message?.includes("UNAUTHORIZED")
-      ? 401
-      : err.message?.includes("FORBIDDEN")
-      ? 403
-      : 400;
-    return Response.json({ error: err.message }, { status });
+export const GET = wrapRoute(null, async ({ op, club, searchParams }) => {
+  if (!op) {
+    return apiError("missing_op", 400);
   }
-}
+
+  // Phase 1 stub dispatcher (full ops in Phase 7)
+  return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });
+});
+
+export const POST = wrapRoute(null, async ({ op, club, body }) => {
+  if (!op) {
+    return apiError("missing_op", 400);
+  }
+
+  // Phase 1 stub dispatcher (full ops in Phase 7)
+  return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });
+});

@@ -1,49 +1,134 @@
 // apps/web/app/api/media/route.ts
-import pool from "../../../lib/db.ts";
-import { withTenant } from "../../../lib/db/with-tenant.ts";
-import { getAuthContext } from "../../../lib/auth.ts";
+/**
+ * /api/media
+ * Implements Pack §4.4 Media Ops:
+ * - GET status (admin, coach, td, analyst, annotator, qa_lead)
+ * - GET play (checkPlay: never board; player only with player_clips flag + own clip)
+ * - GET/POST parts (admin, qa_lead, analyst)
+ * - POST start, finish, link, local (admin, qa_lead, analyst)
+ */
 
-export async function GET(req: Request) {
-  try {
-    const { clubId } = await getAuthContext(req);
+import { wrapRoute, apiResponse, apiError, type Role } from "../../../lib/tg/core.ts";
+import {
+  getMediaStatus,
+  getMediaPlay,
+  getMediaParts,
+  startMediaUpload,
+  finishMediaUpload,
+  linkMedia,
+  localMedia,
+  MAX_PLAY_EXPIRES_S,
+  MAX_PART_EXPIRES_S,
+} from "../../../lib/media/store.ts";
 
-    const { searchParams } = new URL(req.url);
-    const matchId = Number(searchParams.get("match_id") ?? 0);
-    if (!matchId) {
-      return Response.json({ error: "missing_match_id" }, { status: 400 });
-    }
+const STATUS_ROLES: Role[] = ["admin", "coach", "td", "analyst", "annotator", "qa_lead"];
+const PLAY_ROLES: Role[] = ["admin", "coach", "td", "analyst", "annotator", "qa_lead", "player"];
+const WRITE_ROLES: Role[] = ["admin", "qa_lead", "analyst"];
 
-    // Explicit lookup of the match first for the current tenant
-    const matchExists = await withTenant(pool, clubId, async (c) => {
-      const { rows } = await c.query(
-        `SELECT id FROM tg_match WHERE id = $1 AND club_id = $2`,
-        [matchId, clubId]
-      );
-      return rows.length > 0;
-    });
-
-    if (!matchExists) {
-      return Response.json({ error: "match_not_found" }, { status: 404 });
-    }
-
-    const rows = await withTenant(pool, clubId, async (c) => {
-      const { rows } = await c.query(
-        `SELECT id, club_id, filename, s3_key, bytes, duration_ms, upload_state
-           FROM media_asset
-          WHERE match_id = $1 AND club_id = $2
-          ORDER BY id DESC`,
-        [matchId, clubId]
-      );
-      return rows;
-    });
-
-    return Response.json({ rows });
-  } catch (err: any) {
-    const status = err.message?.includes("UNAUTHORIZED")
-      ? 401
-      : err.message?.includes("FORBIDDEN")
-      ? 403
-      : 400;
-    return Response.json({ error: err.message }, { status });
+export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
+  if (!op) {
+    return apiError("missing_op", 400);
   }
-}
+
+  let result;
+  switch (op) {
+    case "status": {
+      if (!STATUS_ROLES.includes(user.role)) {
+        return apiError("forbidden", 403);
+      }
+      const assetId = Number(searchParams.get("asset_id") || searchParams.get("id"));
+      result = await getMediaStatus(club, user.id, assetId);
+      break;
+    }
+
+    case "play": {
+      if (!PLAY_ROLES.includes(user.role)) {
+        return apiError("forbidden", 403);
+      }
+      const assetId = Number(searchParams.get("asset_id") || searchParams.get("id"));
+      const expParam = searchParams.get("expires_in");
+      const expiresIn = expParam !== null ? Number(expParam) : MAX_PLAY_EXPIRES_S;
+      const annParam = searchParams.get("ann") || searchParams.get("ann_id");
+      const annId = annParam !== null ? Number(annParam) : undefined;
+      result = await getMediaPlay(club, user.id, user.role, assetId, expiresIn, annId);
+      break;
+    }
+
+    case "parts": {
+      if (!WRITE_ROLES.includes(user.role)) {
+        return apiError("forbidden", 403);
+      }
+      const assetId = Number(searchParams.get("asset_id") || searchParams.get("id"));
+      const startPart = Number(searchParams.get("start_part") || 1);
+      const endPart = Number(searchParams.get("end_part") || startPart);
+      const expParam = searchParams.get("expires_in");
+      const expiresIn = expParam !== null ? Number(expParam) : MAX_PART_EXPIRES_S;
+      result = await getMediaParts(club, assetId, startPart, endPart, expiresIn);
+      break;
+    }
+
+    default:
+      return apiError("unknown_op", 400, `العملية ${op} غير مدعومة`);
+  }
+
+  if (result.status !== 200) {
+    return apiError(result.error || "error", result.status, result.error_ar);
+  }
+  return apiResponse(result.data);
+});
+
+export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
+  if (!op) {
+    return apiError("missing_op", 400);
+  }
+
+  if (!WRITE_ROLES.includes(user.role)) {
+    return apiError("forbidden", 403);
+  }
+
+  let result;
+  switch (op) {
+    case "start":
+      result = await startMediaUpload(club, user.id, body || {});
+      break;
+
+    case "parts": {
+      const assetId = Number(body?.asset_id);
+      // Validate start_part / end_part: if provided they must be safe integers; nulls and non-integers must not silently coerce to valid values.
+      const rawStart = body?.start_part;
+      const rawEnd = body?.end_part;
+      if (
+        (rawStart !== undefined && typeof rawStart !== "number") ||
+        (rawEnd !== undefined && typeof rawEnd !== "number")
+      ) {
+        return apiError("invalid_part_range", 400, "نطاق الأجزاء يجب أن يكون أرقاماً");
+      }
+      const startPart = rawStart === undefined ? 1 : rawStart;
+      const endPart = rawEnd === undefined ? startPart : rawEnd;
+      const rawExp = body?.expires_in;
+      const expiresIn = rawExp === undefined ? MAX_PART_EXPIRES_S : Number(rawExp);
+      result = await getMediaParts(club, assetId, startPart, endPart, expiresIn);
+      break;
+    }
+
+    case "finish":
+      result = await finishMediaUpload(club, user.id, body || {});
+      break;
+
+    case "link":
+      result = await linkMedia(club, user.id, body || {});
+      break;
+
+    case "local":
+      result = await localMedia(club, user.id, body || {});
+      break;
+
+    default:
+      return apiError("unknown_op", 400, `العملية ${op} غير مدعومة`);
+  }
+
+  if (result.status !== 200) {
+    return apiError(result.error || "error", result.status, result.error_ar);
+  }
+  return apiResponse(result.data);
+});

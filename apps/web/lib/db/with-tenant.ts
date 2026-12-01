@@ -8,31 +8,34 @@ import { ensureRuntimeRoleGuard } from "../db.ts";
 export const CLUBS = ["GCLUB", "TEST-000"] as const;
 export type ClubId = (typeof CLUBS)[number];
 
+export const TEST_TENANT_ROLES = ["admin", "qa_lead", "annotator", "analyst"] as const;
+
 export interface TenantUser {
   id?: number;
-  clubId?: string;
+  email?: string;
   role?: string;
+  name?: string;
+  name_ar?: string;
 }
 
 /**
- * Derives and validates the effective tenant ID for a request.
- * Strictly requires an authenticated user with an assigned club_id.
- * Rejects anonymous access and prevents tenant spoofing.
+ * Tenant rules come from the pack (§5.2):
+ * Exactly two tenants, GCLUB and TEST-000. The user has NO club.
+ * tenantFor(user, requested) returns TEST-000 only when it is requested and the role
+ * is admin, qa_lead, annotator or analyst; every other request acts in GCLUB.
  */
 export function tenantFor(
   user?: TenantUser | null,
   requestedClubId?: string | null
-): string {
-  if (!user) {
-    throw new Error("UNAUTHORIZED: Authentication required");
+): ClubId {
+  if (
+    requestedClubId === "TEST-000" &&
+    user?.role &&
+    TEST_TENANT_ROLES.includes(user.role as any)
+  ) {
+    return "TEST-000";
   }
-  if (!user.clubId) {
-    throw new Error("FORBIDDEN: User has no assigned club membership");
-  }
-  if (requestedClubId && requestedClubId !== user.clubId) {
-    throw new Error(`FORBIDDEN: User of '${user.clubId}' cannot access tenant '${requestedClubId}'`);
-  }
-  return user.clubId;
+  return "GCLUB";
 }
 
 /**

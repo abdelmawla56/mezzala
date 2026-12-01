@@ -109,7 +109,8 @@ def test_jobs_are_tenant_scoped_for_app_global_for_worker(scratch):
 
 
 def test_migrations_roll_back_and_reapply(scratch):
-    for _ in range(5):
+    n_files = len(list(scratch["mdir"].glob("*.sql")))
+    for _ in range(n_files - 2):                       # roll back everything above 0002 (0001 is the baseline stand-in)
         dbmate(scratch["url"], scratch["mdir"], "rollback")
     with psycopg.connect(scratch["url"]) as c:
         assert c.execute("SELECT to_regclass('media_job')").fetchone()[0] is None
@@ -118,3 +119,37 @@ def test_migrations_roll_back_and_reapply(scratch):
     with psycopg.connect(scratch["app"]) as a:
         as_tenant(a, "GCLUB")
         assert count(a, "annotation_revision") >= 2
+
+
+def test_every_view_runs_as_its_caller(scratch):
+    """A view owned by a superuser bypasses RLS for whoever reads it. Every view must be security_invoker."""
+    with psycopg.connect(scratch["url"]) as c:
+        bad = [r[0] for r in c.execute(
+            "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind = 'v' "
+            "AND NOT coalesce(c.reloptions @> ARRAY['security_invoker=true'], false)")]
+    assert bad == [], f"views without security_invoker: {bad}"
+
+
+def test_view_over_tenant_table_does_not_leak(scratch):
+    with psycopg.connect(scratch["url"], autocommit=True) as su:
+        su.execute("CREATE VIEW v_leak_probe AS SELECT id, club_id FROM annotation")
+        su.execute("GRANT SELECT ON v_leak_probe TO mz_app")
+        try:
+            su.execute("SELECT mz_harden_views()")
+            with psycopg.connect(scratch["app"]) as a:
+                as_tenant(a, "GCLUB")
+                rows = a.execute("SELECT DISTINCT club_id FROM v_leak_probe").fetchall()
+                assert rows == [("GCLUB",)]
+        finally:
+            su.execute("DROP VIEW v_leak_probe")
+
+
+def test_queue_stats_view_is_tenant_scoped(scratch):
+    with psycopg.connect(scratch["app"]) as a:
+        for club in ("GCLUB", "TEST-000"):
+            as_tenant(a, club)
+            a.execute("INSERT INTO media_job (club_id, kind, asset_ref, idempotency_key) VALUES (%s,'probe','9',%s)", [club, "view-" + club])
+            a.commit()
+        as_tenant(a, "GCLUB")
+        assert {r[0] for r in a.execute("SELECT club_id FROM v_media_queue_stats")} == {"GCLUB"}

@@ -1,36 +1,20 @@
 // apps/web/app/api/ai-tagging/route.ts
-import { getAuthContext } from "../../../lib/auth.ts";
+/**
+ * /api/ai-tagging
+ * Implements Pack §4.3 & §6: propose, run, bulk_accept, gates, adapters.
+ */
 
-export async function GET(req: Request) {
-  try {
-    await getAuthContext(req);
-  } catch (err: any) {
-    const status = err.message?.includes("FORBIDDEN") ? 403 : 401;
-    return Response.json({ error: err.message }, { status });
-  }
-  return Response.json(
-    {
-      error: "no_vendor",
-      message_en: "No AI tagging vendor connected yet",
-      message_ar: "لا يوجد مورد وسم ذكاء اصطناعي متصل بعد"
-    },
-    { status: 409 }
-  );
-}
+import { wrapRoute, apiResponse, apiError } from "../../../lib/tg/core.ts";
 
-export async function POST(req: Request) {
-  try {
-    await getAuthContext(req);
-  } catch (err: any) {
-    const status = err.message?.includes("FORBIDDEN") ? 403 : 401;
-    return Response.json({ error: err.message }, { status });
-  }
-  return Response.json(
-    {
-      error: "no_vendor",
-      message_en: "No AI tagging vendor connected yet",
-      message_ar: "لا يوجد مورد وسم ذكاء اصطناعي متصل بعد"
-    },
-    { status: 409 }
-  );
-}
+// Role gate per pack §4.3: admin, analyst, qa_lead, annotator
+const AI_ROLES = ["admin", "analyst", "qa_lead", "annotator"] as const;
+
+export const GET = wrapRoute([...AI_ROLES], async ({ op, club, searchParams }) => {
+  // If no vendor connected in club tenant -> 409 no_vendor per Rule 80 / Pack §4.3
+  return apiError("no_vendor", 409, "لا يوجد مورد وسم ذكاء اصطناعي متصل بعد", { op, club });
+});
+
+export const POST = wrapRoute([...AI_ROLES], async ({ op, club, body }) => {
+  // If no vendor connected in club tenant -> 409 no_vendor per Rule 80 / Pack §4.3
+  return apiError("no_vendor", 409, "لا يوجد مورد وسم ذكاء اصطناعي متصل بعد", { op, club });
+});

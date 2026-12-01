@@ -5,22 +5,28 @@
   "private": true,
   "scripts": {
     "dev": "next dev -p 3600",
+    "dev:test": "node scripts/dev-test.mjs",
     "build": "next build",
     "start": "next start",
     "db:setup": "node scripts/db-migrate.mjs && node scripts/db-seed.mjs",
+    "db:test:reset": "node scripts/db-test-reset.mjs",
+    "test:env:up": "node scripts/test-env-up.mjs",
+    "test:env:down": "node scripts/test-env-down.mjs",
     "check:rls": "node scripts/tenant-leak-check.mjs",
-    "check:all": "node scripts/tenant-leak-check.mjs && node scripts/tagging-check.mjs && node scripts/qa-ai-check.mjs && node scripts/video-check.mjs && node scripts/api-check.mjs && npx tsc --noEmit && npm run build",
+    "check:all": "node scripts/db-baseline-check.mjs && node scripts/tenant-leak-check.mjs && node scripts/tagging-check.mjs && node scripts/tagging-flow-check.mjs && node scripts/qa-check.mjs && node scripts/qa-flow-check.mjs && node scripts/qa-signoff-check.mjs && node scripts/qa-ai-check.mjs && node scripts/video-check.mjs && node scripts/media-flow-check.mjs && node scripts/api-check.mjs && npx tsc --noEmit && npm run build",
     "test": "vitest run"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1175.0",
     "@aws-sdk/s3-request-presigner": "^3.1175.0",
+    "bcryptjs": "^3.0.3",
     "next": "^15.0.0",
     "pg": "^8.13.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@types/bcryptjs": "^2.4.6",
     "@types/node": "^22.0.0",
     "@types/pg": "^8.11.0",
     "@types/react": "^19.0.0",

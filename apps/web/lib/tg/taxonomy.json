@@ -1,0 +1,333 @@
+{
+  "_source": "MEZZALA Developer Pack, sections 3.2 Event terms, 3.3 Interval terms, 3.4 Qualifier and outcome values (taxonomy.ts:92-110, 117-120). Transcribed from the PDF text.",
+  "_notes": [
+    "ball_outcome: the pack's code set is {to_teammate,to_opponent,loose,out,retained,unknown}; the spec differs (MI-01). Use the code set and record the discrepancy as ASSUMED.",
+    "'location' is only recorded where the term rows state it. null means the term table does not say; do not invent it.",
+    "Arabic labels and definitions are not part of this file."
+  ],
+  "value_sets": {
+    "ball_outcome": [
+      "to_teammate",
+      "to_opponent",
+      "loose",
+      "out",
+      "retained",
+      "unknown"
+    ],
+    "body_part": [
+      "right_foot",
+      "left_foot",
+      "head",
+      "other"
+    ],
+    "pass.outcome": [
+      "completed",
+      "incomplete",
+      "out",
+      "offside",
+      "unknown"
+    ],
+    "pass.height": [
+      "ground",
+      "low",
+      "high"
+    ],
+    "pass.restart": [
+      "none",
+      "throw_in",
+      "corner",
+      "free_kick",
+      "goal_kick",
+      "kick_off"
+    ],
+    "shot.outcome": [
+      "goal",
+      "saved",
+      "blocked",
+      "off_target",
+      "woodwork",
+      "unknown"
+    ],
+    "shot.restart": [
+      "none",
+      "penalty",
+      "free_kick",
+      "corner_direct"
+    ],
+    "take_on.outcome": [
+      "success",
+      "dispossessed",
+      "lost_control",
+      "foul_won",
+      "unknown"
+    ],
+    "tackle.outcome": [
+      "won",
+      "missed",
+      "foul",
+      "unknown"
+    ],
+    "block.blocked": [
+      "shot",
+      "pass",
+      "cross",
+      "unknown"
+    ],
+    "foul.card": [
+      "none",
+      "yellow",
+      "second_yellow",
+      "red",
+      "unknown"
+    ],
+    "gk_action.gk_type": [
+      "save",
+      "claim",
+      "punch",
+      "smother",
+      "sweep",
+      "unknown"
+    ],
+    "team_press.close": [
+      "regain",
+      "forced_long",
+      "broken",
+      "foul",
+      "stoppage",
+      "unknown"
+    ],
+    "phase.close": [
+      "success",
+      "failure"
+    ],
+    "phase.phase_code": [
+      "P1",
+      "P2",
+      "P3",
+      "P4",
+      "P5",
+      "P6",
+      "P7",
+      "P8",
+      "P9",
+      "P10",
+      "P11",
+      "P12",
+      "P13"
+    ],
+    "yes_no_fields": [
+      "yes",
+      "no",
+      "unknown"
+    ]
+  },
+  "roles": [
+    "actor",
+    "intended_recipient",
+    "receiver",
+    "opponent",
+    "winner",
+    "loser",
+    "target",
+    "fouled"
+  ],
+  "terms": {
+    "pass": {
+      "kind": "event",
+      "location": "start+end",
+      "required": [
+        "outcome",
+        "intended_recipient"
+      ],
+      "optional": [
+        "height",
+        "body_part",
+        "restart",
+        "cross",
+        "under_pressure_observed"
+      ],
+      "rules": [
+        "receiver only when outcome is completed; auto-filled from intended_recipient",
+        "height default ground",
+        "restart default none"
+      ]
+    },
+    "shot": {
+      "kind": "event",
+      "location": "start",
+      "required": [
+        "body_part",
+        "outcome"
+      ],
+      "optional": [
+        "restart",
+        "first_time",
+        "goal_y",
+        "goal_z"
+      ],
+      "rules": [
+        "goal-frame goal_y and goal_z accepted"
+      ]
+    },
+    "own_goal": {
+      "kind": "event",
+      "location": "start",
+      "required": [],
+      "optional": []
+    },
+    "carry": {
+      "kind": "event",
+      "location": "start+end",
+      "required": [],
+      "optional": [],
+      "rules": [
+        "usually derived; tag by hand only when the pass's coverage lists carry"
+      ]
+    },
+    "take_on": {
+      "kind": "event",
+      "location": "start",
+      "required": [
+        "outcome",
+        "participant:opponent"
+      ],
+      "optional": [
+        "ball_outcome"
+      ]
+    },
+    "tackle": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "outcome",
+        "ball_outcome",
+        "participant:opponent"
+      ],
+      "optional": []
+    },
+    "interception": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "ball_outcome"
+      ],
+      "optional": [
+        "body_part"
+      ],
+      "rules": [
+        "link: intercepts -> opponent pass within 3000 ms"
+      ]
+    },
+    "block": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "blocked",
+        "ball_outcome"
+      ],
+      "optional": []
+    },
+    "clearance": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "body_part",
+        "ball_outcome"
+      ],
+      "optional": [
+        "aerial"
+      ]
+    },
+    "recovery": {
+      "kind": "event",
+      "location": null,
+      "required": [],
+      "optional": [],
+      "rules": [
+        "ball_outcome must be retained (set automatically)"
+      ]
+    },
+    "aerial_duel": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "ball_outcome",
+        "winner",
+        "loser"
+      ],
+      "optional": [],
+      "rules": [
+        "no single actor",
+        "winner is the same side as the annotation; loser is the other side"
+      ]
+    },
+    "foul": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "card",
+        "participant:fouled"
+      ],
+      "optional": [
+        "advantage",
+        "penalty_awarded"
+      ]
+    },
+    "gk_action": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "gk_type",
+        "ball_outcome"
+      ],
+      "optional": [],
+      "rules": [
+        "link: saves -> opponent shot within 3000 ms"
+      ]
+    },
+    "miscontrol": {
+      "kind": "event",
+      "location": null,
+      "required": [
+        "ball_outcome"
+      ],
+      "optional": []
+    },
+    "pressure": {
+      "kind": "interval",
+      "location": null,
+      "required": [],
+      "optional": [],
+      "rules": [
+        "actor = presser; target = pressed player",
+        "no distance threshold (unset by design)"
+      ]
+    },
+    "team_press": {
+      "kind": "interval",
+      "location": null,
+      "required": [],
+      "optional": [
+        "close"
+      ],
+      "rules": [
+        "close.outcome in team_press.close"
+      ]
+    },
+    "phase": {
+      "kind": "interval",
+      "location": null,
+      "required": [
+        "phase_code"
+      ],
+      "optional": [
+        "close"
+      ],
+      "rules": [
+        "phase_code P1..P13",
+        "close.result optional",
+        "opening one phase closes the open one"
+      ]
+    }
+  }
+}

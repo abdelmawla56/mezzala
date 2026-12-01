@@ -22,7 +22,8 @@ if (
 if (!process.env.DATABASE_URL_OWNER) {
   try {
     const __dirname = path.dirname(fileURLToPath(import.meta.url));
-    const envPath = path.resolve(__dirname, "../.env.local");
+    const envFile = process.env.MZ_ENV_FILE || ".env.local";
+    const envPath = path.resolve(__dirname, `../${envFile}`);
     if (existsSync(envPath)) {
       const lines = readFileSync(envPath, "utf8").split("\n");
       for (const line of lines) {

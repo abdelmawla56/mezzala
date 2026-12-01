@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 /**
- * qa-ai-check.mjs
- * Validates QA decisions (append-only), route handlers, and AI tagging contract.
+ * scripts/qa-ai-check.mjs
+ * Validates /api/qa and /api/ai-tagging endpoints under Pack Phase 1 & 4a rules.
+ * Enforces zero debris and table count invariance.
  */
 
+import "./load-test-env.mjs";
 import { readFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
+import { assertNoDebris, getTableCounts } from "./db-baseline-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const envPath = path.resolve(__dirname, "../.env.local");
+const envPath = path.resolve(__dirname, "../.env.test.local");
 
 function loadEnv(filePath) {
   if (!existsSync(filePath)) throw new Error(`Missing .env.local at ${filePath}`);
@@ -27,121 +30,141 @@ function loadEnv(filePath) {
 }
 
 loadEnv(envPath);
+const BASE_URL = process.env.TEST_BASE_URL || "http://localhost:3601";
+const ownerPool = new pg.Pool({ connectionString: process.env.DATABASE_URL_OWNER, max: 2 });
 
-const { DATABASE_URL, DATABASE_URL_OWNER } = process.env;
-import pool from "../lib/db.ts";
-const ownerPool = new pg.Pool({ connectionString: DATABASE_URL_OWNER, max: 2 });
-
-import { GET as qaGET } from "../app/api/qa/route.ts";
-import { GET as aiGET, POST as aiPOST } from "../app/api/ai-tagging/route.ts";
-import { withTenant } from "../lib/db/with-tenant.ts";
-import { hashToken } from "../lib/auth.ts";
-
-async function run() {
-  console.log("=== Running qa-ai-check.mjs ===");
-  const ownerClient = await ownerPool.connect();
-  let matchId;
-  const token = "qa_ai_check_token_123";
-
-  try {
-    const matchRes = await ownerClient.query(
-      "INSERT INTO tg_match (club_id, code, match_date, home_team, away_team) VALUES ('GCLUB', 'QA_AI_CHECK_FIXTURE', CURRENT_DATE, 'HomeQA', 'AwayQA') RETURNING id"
-    );
-    matchId = matchRes.rows[0].id;
-
-    const userRes = await ownerClient.query("SELECT id FROM users WHERE email = 'admin@gclub.dev'");
-    const userId = userRes.rows[0]?.id || 1;
-    await ownerClient.query(
-      "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, now() + interval '1 hour') ON CONFLICT (token_hash) DO UPDATE SET expires_at = EXCLUDED.expires_at",
-      [hashToken(token), userId]
-    );
-
-    let annId;
-    let qdId;
-    await withTenant(pool, "GCLUB", async (c) => {
-      const annRes = await c.query("INSERT INTO annotation (club_id, match_id) VALUES ('GCLUB', $1) RETURNING id", [matchId]);
-      annId = annRes.rows[0].id;
-
-      // QA decision workflow: insert decision
-      const qdRes = await c.query(
-        "INSERT INTO qa_decision (club_id, annotation_id, decision) VALUES ('GCLUB', $1, 'accept') RETURNING id",
-        [annId]
-      );
-      qdId = qdRes.rows[0].id;
-    });
-    console.log("PASS: QA decision recorded in tenant context");
-
-    // Test GET /api/qa route
-    const req = new Request(`http://localhost:3600/api/qa?match_id=${matchId}`, {
-      headers: { authorization: `Bearer ${token}` }
-    });
-    const res = await qaGET(req);
-    const json = await res.json();
-    if (res.status !== 200 || json.rows.length !== 1 || json.rows[0].decision !== "accept") {
-      throw new Error(`GET /api/qa failed: status=${res.status}, body=${JSON.stringify(json)}`);
+function assertCountsMatch(before, after) {
+  const diffs = [];
+  for (const table of Object.keys(before)) {
+    if (before[table] !== after[table]) {
+      diffs.push(`${table}: before=${before[table]}, after=${after[table]} (diff: ${after[table] - before[table]})`);
     }
-    console.log("PASS: GET /api/qa verified via authenticated session");
-
-    // Test append-only: mz_app cannot update or delete qa_decision
-    let updateDenied = false;
-    try {
-      await withTenant(pool, "GCLUB", async (c) => {
-        await c.query("UPDATE qa_decision SET decision = 'reject' WHERE id = $1", [qdId]);
-      });
-    } catch (err) {
-      if (err.message.includes("permission denied") || err.code === "42501" || err.message.includes("append-only")) {
-        updateDenied = true;
-      }
-    }
-    if (!updateDenied) {
-      throw new Error("FAIL: mz_app was able to update qa_decision!");
-    }
-    console.log("PASS: qa_decision append-only update denied");
-
-    // Test AI tagging endpoint contract (anonymous -> 401, authenticated -> 409)
-    const aiReqAnon = new Request("http://localhost:3600/api/ai-tagging");
-    const aiResAnon = await aiGET(aiReqAnon);
-    if (aiResAnon.status !== 401) {
-      throw new Error(`Expected 401 on anonymous AI tagging GET, got ${aiResAnon.status}`);
-    }
-
-    const aiReqGet = new Request("http://localhost:3600/api/ai-tagging", {
-      headers: { authorization: `Bearer ${token}` }
-    });
-    const aiResGet = await aiGET(aiReqGet);
-    const aiJsonGet = await aiResGet.json();
-    if (aiResGet.status !== 409 || aiJsonGet.error !== "no_vendor" || !aiJsonGet.message_en || !aiJsonGet.message_ar) {
-      throw new Error(`GET /api/ai-tagging contract violation: ${JSON.stringify(aiJsonGet)}`);
-    }
-
-    const aiReqPost = new Request("http://localhost:3600/api/ai-tagging", {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}` }
-    });
-    const aiResPost = await aiPOST(aiReqPost);
-    const aiJsonPost = await aiResPost.json();
-    if (aiResPost.status !== 409 || aiJsonPost.error !== "no_vendor") {
-      throw new Error(`POST /api/ai-tagging contract violation: ${JSON.stringify(aiJsonPost)}`);
-    }
-    console.log("PASS: AI tagging contract verified (HTTP 409 bilingual no_vendor response)");
-
-  } finally {
-    if (matchId) {
-      await ownerClient.query("SET session_replication_role = 'replica'");
-      await ownerClient.query("DELETE FROM sessions WHERE token_hash = $1", [hashToken(token)]);
-      await ownerClient.query("DELETE FROM qa_decision WHERE club_id = 'GCLUB'");
-      await ownerClient.query("DELETE FROM annotation WHERE match_id = $1", [matchId]);
-      await ownerClient.query("DELETE FROM tg_match WHERE id = $1", [matchId]);
-      await ownerClient.query("SET session_replication_role = 'origin'");
-    }
-    ownerClient.release();
-    await pool.end();
-    await ownerPool.end();
   }
-  console.log("=== qa-ai-check.mjs PASSED ===");
+  if (diffs.length > 0) {
+    throw new Error(`Database row counts differed after qa-ai-check run!\n  ${diffs.join("\n  ")}`);
+  }
 }
 
-run().catch((err) => {
-  console.error("qa-ai-check failed:", err);
+async function run() {
+  console.log("=== Running qa-ai-check.mjs (Phase 1 & 4a API) ===");
+
+  const ownerClient = await ownerPool.connect();
+  let countsBefore;
+  let maxAuditId;
+  let initialTokens = [];
+  let cleanupArmed = false;
+
+  try {
+    countsBefore = await getTableCounts(ownerClient);
+    assertNoDebris(countsBefore);
+
+    const auditRes = await ownerClient.query("SELECT COALESCE(MAX(id), 0) AS max FROM audit_log");
+    maxAuditId = Number(auditRes.rows[0].max);
+    const sessRes = await ownerClient.query("SELECT token_hash FROM sessions");
+    initialTokens = sessRes.rows.map((r) => r.token_hash);
+    cleanupArmed = true;
+
+    // 1. Sign in as qa_lead
+    const qaLeadRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "qalead@mezzala.test", password: "Password123!" }),
+    });
+    const qaCookie = qaLeadRes.headers.get("set-cookie")?.split(";")[0] || "";
+
+    // 2. Sign in as player
+    const playerRes = await fetch(`${BASE_URL}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "player@mezzala.test", password: "Password123!" }),
+    });
+    const playerCookie = playerRes.headers.get("set-cookie")?.split(";")[0] || "";
+
+    // 3. Player accessing /api/qa -> 403 Forbidden
+    const playerQa = await fetch(`${BASE_URL}/api/qa?op=home`, {
+      headers: { Cookie: playerCookie },
+    });
+    if (playerQa.status !== 403) {
+      throw new Error(`Player accessing QA returned ${playerQa.status}, expected 403`);
+    }
+    console.log("   [PASS] Player accessing /api/qa -> 403 Forbidden");
+
+    // 4. QA Lead accessing /api/qa GET op=home -> 200 OK (Phase 4a implementation)
+    const qaLeadQa = await fetch(`${BASE_URL}/api/qa?op=home`, {
+      headers: { Cookie: qaCookie },
+    });
+    if (qaLeadQa.status !== 200) {
+      throw new Error(`QA Lead accessing QA home returned ${qaLeadQa.status}, expected 200`);
+    }
+    console.log("   [PASS] QA Lead accessing /api/qa?op=home -> 200 OK");
+
+    // 5. QA Lead accessing /api/qa POST op=run -> 501 not_implemented (Phase 4a requirement)
+    const qaLeadPostRun = await fetch(`${BASE_URL}/api/qa`, {
+      method: "POST",
+      headers: { Cookie: qaCookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "run" }),
+    });
+    if (qaLeadPostRun.status !== 501) {
+      throw new Error(`QA Lead POST op=run returned ${qaLeadPostRun.status}, expected 501`);
+    }
+    console.log("   [PASS] QA Lead POST /api/qa op=run -> 501 not_implemented");
+
+    // 6. AI Tagging in club tenant without vendor -> 409 no_vendor
+    const aiGet = await fetch(`${BASE_URL}/api/ai-tagging?op=run`, {
+      headers: { Cookie: qaCookie },
+    });
+    const aiGetData = await aiGet.json();
+    if (aiGet.status !== 409 || aiGetData.error !== "no_vendor") {
+      throw new Error(`AI tagging returned ${aiGet.status}: ${JSON.stringify(aiGetData)}, expected 409 no_vendor`);
+    }
+    if (!aiGetData.error_ar) {
+      throw new Error("AI tagging response missing error_ar bilingual translation");
+    }
+    console.log("   [PASS] GET /api/ai-tagging -> 409 no_vendor (bilingual response verified)");
+
+    const aiPost = await fetch(`${BASE_URL}/api/ai-tagging`, {
+      method: "POST",
+      headers: { Cookie: qaCookie, "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "propose" }),
+    });
+    const aiPostData = await aiPost.json();
+    if (aiPost.status !== 409 || aiPostData.error !== "no_vendor") {
+      throw new Error(`AI tagging POST returned ${aiPost.status}, expected 409 no_vendor`);
+    }
+    console.log("   [PASS] POST /api/ai-tagging -> 409 no_vendor");
+
+    console.log("ALL qa-ai-check.mjs CHECKS PASSED!");
+  } finally {
+    try {
+      if (cleanupArmed) {
+        try {
+          await ownerClient.query("SET session_replication_role = replica;");
+          if (maxAuditId !== undefined) {
+            await ownerClient.query("DELETE FROM audit_log WHERE id > $1", [maxAuditId]);
+          }
+          if (initialTokens.length > 0) {
+            await ownerClient.query("DELETE FROM sessions WHERE token_hash != ALL($1::text[])", [initialTokens]);
+          } else {
+            await ownerClient.query("DELETE FROM sessions");
+          }
+          await ownerClient.query("SET session_replication_role = DEFAULT;");
+        } catch (e) {
+          console.error("Cleanup error:", e.message);
+        }
+
+        const countsAfter = await getTableCounts(ownerClient);
+        assertCountsMatch(countsBefore, countsAfter);
+        console.log(`   [PASS] Table row counts before and after are identical across all ${Object.keys(countsBefore).length} tables`);
+      }
+    } finally {
+      ownerClient.release();
+      await ownerPool.end();
+    }
+  }
+}
+
+run().catch(async (err) => {
+  console.error(err);
+  await ownerPool.end().catch(() => {});
   process.exit(1);
 });
