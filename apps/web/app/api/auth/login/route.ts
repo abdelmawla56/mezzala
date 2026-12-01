@@ -16,7 +16,7 @@ function isValidOrigin(req: Request): boolean {
   return false;
 }
 
-export function extractClientIp(req: Request): string | null {
+function extractClientIp(req: Request): string | null {
   if (process.env.TRUST_PROXY === "true") {
     return (
       req.headers.get("x-forwarded-for")?.split(",")[0].trim() ||
