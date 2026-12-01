@@ -34,3 +34,10 @@ terraform/*.tfvars
 *.log
 *.tmp
 apps/web/.test-server.pid
+
+# Local editor, prompts, review digests & scratch files
+.vscode/
+files/
+ASSUMED.md
+docs/*.md
+infra/ANTIGRAVITY_PROMPT.md
