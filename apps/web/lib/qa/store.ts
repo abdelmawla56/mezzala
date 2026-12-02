@@ -26,6 +26,7 @@ import type { Role } from "../tg/core.ts";
 import { derive } from "../tagging/time.ts";
 import { isQaPassed, canonicalSnapshotDigest } from "./qa-passed.ts";
 import { matchPasses, MATCHER_VERSION, type AgreementEvent } from "./agreement.ts";
+import { computeMatchMetrics, ENGINE_VERSION } from "./metrics.ts";
 
 let _taxonomyCache: any = null;
 function getTaxonomyFieldsData() {
@@ -820,23 +821,147 @@ export async function getQaSnapshot(
  */
 export async function getQaRun(
   clubId: ClubId,
-  runId: number
+  runId?: number,
+  matchId?: number
 ): Promise<QaResult> {
   return withTenant(pool, clubId, async (c) => {
-    if (!runId) {
-      return { status: 400, error: "run_id_required", error_ar: "معرف التشغيل مطلوب" };
+    if (!runId && !matchId) {
+      return { status: 400, error: "run_id_required", error_ar: "معرف التشغيل أو المباراة مطلوب" };
     }
 
-    const res = await c.query(
-      `SELECT * FROM analysis_run WHERE id = $1 AND club_id = $2`,
-      [runId, clubId]
-    );
+    const res = runId
+      ? await c.query(
+          `SELECT * FROM analysis_run WHERE id = $1 AND club_id = $2`,
+          [runId, clubId]
+        )
+      : await c.query(
+          `SELECT * FROM analysis_run WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+          [matchId, clubId]
+        );
 
     if (res.rows.length === 0) {
       return { status: 404, error: "not_found", error_ar: "تشغيل التحليل غير موجود" };
     }
 
     return { status: 200, data: { run: res.rows[0] } };
+  });
+}
+
+/**
+ * POST /api/qa { op: "run", snapshot_id?, match_id? }
+ * Computes and persists the structured dashboard JSON (`mz-dashboard-match-v1.0`)
+ * from a frozen event_snapshot inside withTenant().
+ * Allowed roles: qa_lead, analyst, admin.
+ */
+export async function postQaRun(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: { snapshot_id?: number; match_id?: number }
+): Promise<QaResult> {
+  if (!["qa_lead", "analyst", "admin"].includes(userRole)) {
+    return { status: 403, error: "forbidden", error_ar: "تشغيل التحليل متاح لقائد الجودة والمحلل والمدير فقط" };
+  }
+
+  const snapshotId = body.snapshot_id ? Number(body.snapshot_id) : 0;
+  const matchId = body.match_id ? Number(body.match_id) : 0;
+  if (!snapshotId && !matchId) {
+    return { status: 400, error: "invalid_request", error_ar: "معرف اللقطة أو المباراة مطلوب" };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    const snapRes = snapshotId
+      ? await c.query(
+          `SELECT * FROM event_snapshot WHERE id = $1 AND club_id = $2`,
+          [snapshotId, clubId]
+        )
+      : await c.query(
+          `SELECT * FROM event_snapshot WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1`,
+          [matchId, clubId]
+        );
+
+    if (snapRes.rows.length === 0) {
+      return { status: 404, error: "snapshot_not_found", error_ar: "لا توجد لقطة مجمدة لهذه المباراة" };
+    }
+    const snap = snapRes.rows[0];
+    const targetMatchId = Number(snap.match_id);
+
+    const matchRes = await c.query(
+      `SELECT m.id, m.code, m.match_date, m.competition, m.venue,
+              ht.name AS home_team, at.name AS away_team
+         FROM tg_match m
+         LEFT JOIN tg_team ht ON ht.id = m.home_team_id AND ht.club_id = m.club_id
+         LEFT JOIN tg_team at ON at.id = m.away_team_id AND at.club_id = m.club_id
+        WHERE m.id = $1 AND m.club_id = $2`,
+      [targetMatchId, clubId]
+    );
+    const mRow = matchRes.rows[0] || { id: targetMatchId };
+
+    const revIds: number[] = Array.isArray(snap.revision_ids)
+      ? snap.revision_ids.map(Number)
+      : [];
+    const revsRes =
+      revIds.length > 0
+        ? await c.query(
+            `SELECT id, annotation_id, term_code, side, period, video_ms, video_end_ms,
+                    period_ms, qualifiers, participants, context, x, y, end_x, end_y
+               FROM annotation_revision
+              WHERE club_id = $1 AND id = ANY($2::bigint[])
+              ORDER BY period ASC, video_ms ASC, id ASC`,
+            [clubId, revIds]
+          )
+        : { rows: [] };
+
+    const lineupRes = await c.query(
+      `SELECT l.player_key, l.shirt, l.label, l.position_code, l.side
+         FROM tg_lineup l
+         JOIN (
+           SELECT side, MAX(version) AS max_ver
+             FROM tg_lineup
+            WHERE match_id = $1 AND club_id = $2
+            GROUP BY side
+         ) lv ON lv.side = l.side AND lv.max_ver = l.version
+        WHERE l.match_id = $1 AND l.club_id = $2`,
+      [targetMatchId, clubId]
+    );
+
+    const covRes = await c.query(
+      `SELECT cov.side, cov.period, cov.term_codes
+         FROM tg_coverage cov
+         JOIN tagging_pass tp ON tp.id = cov.pass_id AND tp.club_id = cov.club_id
+        WHERE tp.match_id = $1 AND cov.club_id = $2`,
+      [targetMatchId, clubId]
+    );
+
+    const dashboard = computeMatchMetrics(revsRes.rows, {
+      match_id: targetMatchId,
+      match_code: mRow.code ?? null,
+      match_date: mRow.match_date ? String(mRow.match_date).slice(0, 10) : null,
+      competition: mRow.competition ?? null,
+      venue: mRow.venue ?? null,
+      home_team: mRow.home_team ?? null,
+      away_team: mRow.away_team ?? null,
+      snapshot_id: Number(snap.id),
+      content_sha256: snap.content_sha256 ?? null,
+      lineup: lineupRes.rows,
+      coverage: covRes.rows,
+    });
+
+    const ins = await c.query(
+      `INSERT INTO analysis_run (club_id, match_id, snapshot_id, engine_version, status, results)
+       VALUES ($1, $2, $3, $4, 'done', $5::jsonb)
+       RETURNING *`,
+      [clubId, targetMatchId, snap.id, ENGINE_VERSION, JSON.stringify(dashboard)]
+    );
+
+    await writeQaAudit(c, userId, clubId, "ANALYSIS_RUN", "analysis_run", String(ins.rows[0].id), {
+      match_id: targetMatchId,
+      snapshot_id: Number(snap.id),
+      engine_version: ENGINE_VERSION,
+      canonical_events: revsRes.rows.length,
+    });
+
+    return { status: 200, data: { run: ins.rows[0] } };
   });
 }
 

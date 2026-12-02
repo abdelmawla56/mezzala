@@ -32,6 +32,7 @@ import {
   saveSync,
   openPass,
   annotate,
+  annotateBatch,
   reviseAnnotation,
   declareCoverage,
   submitPass,
@@ -263,7 +264,7 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
   }
 
   // Pass flow operations per Pack Table 4.1: annotator, qa_lead, analyst
-  const PASS_FLOW_OPS = ["pass.open", "annotate", "revise", "coverage.declare", "pass.submit", "pass.abandon"];
+  const PASS_FLOW_OPS = ["pass.open", "annotate", "annotate.batch", "revise", "coverage.declare", "pass.submit", "pass.abandon"];
   if (PASS_FLOW_OPS.includes(op)) {
     if (!["annotator", "qa_lead", "analyst"].includes(user.role)) {
       return apiError("forbidden", 403);
@@ -342,6 +343,11 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
     }
     case "annotate": {
       const res = await annotate(club, user.id, user.role, body || {});
+      if (res.error) return apiError(res.error, res.status, res.error_ar);
+      return apiResponse(res.data);
+    }
+    case "annotate.batch": {
+      const res = await annotateBatch(club, user.id, user.role, body || {});
       if (res.error) return apiError(res.error, res.status, res.error_ar);
       return apiResponse(res.data);
     }

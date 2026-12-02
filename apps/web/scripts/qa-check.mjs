@@ -255,13 +255,13 @@ async function run() {
     }
     console.log("   [PASS] Coach and Player refused (403) across all /api/qa operations");
 
-    // 3. POST op=run returns 501 not_implemented
-    console.log("\n-> 3. POST ops return 501 not_implemented in Phase 4a");
+    // 3. POST op=run enforces frozen snapshot prerequisite (404 snapshot_not_found on unfrozen match)
+    console.log("\n-> 3. POST op=run enforces frozen snapshot prerequisite");
     const postRun = await postOp(qaLeadCookie, "run", { match_id: matchId });
-    if (postRun.status !== 501 || postRun.data.error !== "not_implemented" || !postRun.data.error_ar) {
-      throw new Error(`POST op=run expected 501 not_implemented, got: ${JSON.stringify(postRun)}`);
+    if (postRun.status !== 404 || postRun.data.error !== "snapshot_not_found" || !postRun.data.error_ar) {
+      throw new Error(`POST op=run expected 404 snapshot_not_found on unfrozen match, got: ${JSON.stringify(postRun)}`);
     }
-    console.log("   [PASS] POST /api/qa op=run -> 501 not_implemented with bilingual payload");
+    console.log("   [PASS] POST /api/qa op=run -> 404 snapshot_not_found with bilingual payload");
 
     // 4. Blindness rule: blind-pass holder only sees own pass in queue, 403 on other items
     console.log("\n-> 4. Blindness rule enforcement");
