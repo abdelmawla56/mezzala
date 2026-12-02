@@ -98,16 +98,16 @@ async function run() {
     }
     console.log("   [PASS] QA Lead accessing /api/qa?op=home -> 200 OK");
 
-    // 5. QA Lead accessing /api/qa POST op=run -> 501 not_implemented (Phase 4a requirement)
+    // 5. QA Lead accessing /api/qa POST op=run without match_id/snapshot_id -> 400 invalid_request
     const qaLeadPostRun = await fetch(`${BASE_URL}/api/qa`, {
       method: "POST",
       headers: { Cookie: qaCookie, "Content-Type": "application/json" },
       body: JSON.stringify({ op: "run" }),
     });
-    if (qaLeadPostRun.status !== 501) {
-      throw new Error(`QA Lead POST op=run returned ${qaLeadPostRun.status}, expected 501`);
+    if (qaLeadPostRun.status !== 400) {
+      throw new Error(`QA Lead POST op=run (empty body) returned ${qaLeadPostRun.status}, expected 400`);
     }
-    console.log("   [PASS] QA Lead POST /api/qa op=run -> 501 not_implemented");
+    console.log("   [PASS] QA Lead POST /api/qa op=run (empty body) -> 400 invalid_request");
 
     // 6. AI Tagging anonymous -> 401, authenticated without vendor -> 409 no_vendor
     const anonAi = await fetch(`${BASE_URL}/api/ai-tagging?op=run`);

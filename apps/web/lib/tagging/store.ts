@@ -1781,6 +1781,605 @@ export async function annotate(
   });
 }
 
+export interface BatchAnnotateItem {
+  client_op_id: string;
+  kind?: "event" | "interval";
+  term_code: string;
+  side: "own" | "opp";
+  video_ms: number;
+  video_end_ms?: number;
+  player_key?: string;
+  shirt?: number;
+  qualifiers?: Record<string, any>;
+  participants?: Record<string, any>;
+  links?: any[];
+  context?: Record<string, any>;
+  location_state?: string;
+  x?: number;
+  y?: number;
+  end_x?: number;
+  end_y?: number;
+  note?: string;
+}
+
+const MAX_BATCH_EVENTS = 2000;
+
+/**
+ * annotate.batch (TG-06): High-throughput atomic batch ingestion.
+ * Validates pass preconditions, latest tg_lineup, latest sync_set, exclusions,
+ * timeline, and tg_direction ONCE per batch inside withTenant(), then validates
+ * every event against all annotate() rules before bulk-inserting annotations and
+ * rev 1 revisions in a single transaction.
+ */
+export async function annotateBatch(
+  clubId: ClubId,
+  userId: number,
+  userRole: Role,
+  body: {
+    pass_id: number;
+    events: BatchAnnotateItem[];
+  }
+): Promise<StoreResult> {
+  if (!body.pass_id || !Array.isArray(body.events) || body.events.length === 0) {
+    return { status: 400, error: "invalid_request", error_ar: "معرف الوسم وقائمة الأحداث مطلوبان" };
+  }
+  if (body.events.length > MAX_BATCH_EVENTS) {
+    return {
+      status: 400,
+      error: "batch_too_large",
+      error_ar: `الحد الأقصى للدفعة هو ${MAX_BATCH_EVENTS} حدث`,
+    };
+  }
+
+  return withTenant(pool, clubId, async (c) => {
+    // 1. Fetch pass and verify owner
+    const passRes = await c.query(
+      "SELECT * FROM tagging_pass WHERE id = $1 AND club_id = $2",
+      [body.pass_id, clubId]
+    );
+    if (passRes.rows.length === 0) {
+      return { status: 404, error: "not_found", error_ar: "الوسم غير موجود" };
+    }
+    const pass = passRes.rows[0];
+    if (pass.user_id !== userId) {
+      return { status: 403, error: "forbidden", error_ar: "الوسم متاح لمالكه فقط" };
+    }
+
+    // 2. Match not signed (checked before pass status, identical to annotate)
+    const signCheck = await c.query(
+      "SELECT action FROM match_signoff WHERE match_id = $1 AND club_id = $2 ORDER BY id DESC LIMIT 1",
+      [pass.match_id, clubId]
+    );
+    if (signCheck.rows[0]?.action === "sign") {
+      return { status: 400, error: "match_signed", error_ar: "المباراة موقعة ومغلقة" };
+    }
+
+    if (pass.status !== "open") {
+      return { status: 400, error: "pass_not_open", error_ar: "الوسم مغلق أو تم تسليمه" };
+    }
+
+    // 3. Pre-fetch match-level context ONCE per batch
+    const mediaRes = pass.media_asset_id
+      ? await c.query(
+          "SELECT duration_ms FROM media_asset WHERE id = $1 AND club_id = $2",
+          [pass.media_asset_id, clubId]
+        )
+      : await c.query(
+          "SELECT duration_ms FROM media_asset WHERE match_id = $1 AND club_id = $2 AND kind IN ('original', 'proxy') ORDER BY id ASC LIMIT 1",
+          [pass.match_id, clubId]
+        );
+    const mediaDurationMs =
+      mediaRes.rows.length > 0 && mediaRes.rows[0].duration_ms
+        ? Number(mediaRes.rows[0].duration_ms)
+        : null;
+
+    const latestSyncRes = await c.query(
+      "SELECT id FROM sync_set WHERE match_id = $1 AND club_id = $2 ORDER BY version DESC LIMIT 1",
+      [pass.match_id, clubId]
+    );
+    const latestSyncId = latestSyncRes.rows[0]?.id ?? null;
+
+    const exclRes = latestSyncId
+      ? await c.query(
+          `SELECT start_video_ms, end_video_ms FROM media_exclusion
+            WHERE sync_set_id = $1 AND club_id = $2`,
+          [latestSyncId, clubId]
+        )
+      : { rows: [] as any[] };
+    const anchorsRes = latestSyncId
+      ? await c.query(
+          `SELECT period, kind, video_ms, period_ms
+             FROM sync_anchor
+            WHERE sync_set_id = $1 AND club_id = $2
+            ORDER BY period, video_ms ASC`,
+          [latestSyncId, clubId]
+        )
+      : { rows: [] as any[] };
+    const lineupRes = await c.query(
+      `SELECT l.*
+         FROM tg_lineup l
+         JOIN (
+           SELECT side, MAX(version) AS max_ver
+             FROM tg_lineup
+            WHERE match_id = $1 AND club_id = $2
+            GROUP BY side
+         ) lv ON lv.side = l.side AND lv.max_ver = l.version
+        WHERE l.match_id = $1 AND l.club_id = $2`,
+      [pass.match_id, clubId]
+    );
+    const timelineRes = await c.query(
+      `SELECT * FROM tg_timeline
+        WHERE match_id = $1 AND club_id = $2
+          AND withdrawn = false
+          AND id NOT IN (
+            SELECT COALESCE((data->>'withdrawn_id')::bigint, 0)
+              FROM tg_timeline
+             WHERE match_id = $1 AND club_id = $2 AND withdrawn = true
+          )
+        ORDER BY period ASC, period_ms ASC, id ASC`,
+      [pass.match_id, clubId]
+    );
+    const dirRes = await c.query(
+      `SELECT DISTINCT ON (period) period, attack_dir
+         FROM tg_direction
+        WHERE club_id = $1 AND match_id = $2
+        ORDER BY period, id DESC`,
+      [clubId, pass.match_id]
+    );
+
+    const exclusions = exclRes.rows.map((r) => ({
+      start: Number(r.start_video_ms),
+      end: Number(r.end_video_ms),
+    }));
+    const anchors = anchorsRes.rows;
+
+    const lineupBySide: Record<string, { byKey: Map<string, any>; byShirt: Map<number, any> }> = {
+      own: { byKey: new Map(), byShirt: new Map() },
+      opp: { byKey: new Map(), byShirt: new Map() },
+    };
+    for (const row of lineupRes.rows) {
+      const sideBucket = lineupBySide[row.side];
+      if (!sideBucket) continue;
+      if (row.player_key) sideBucket.byKey.set(String(row.player_key), row);
+      if (row.shirt !== null && row.shirt !== undefined) sideBucket.byShirt.set(Number(row.shirt), row);
+    }
+
+    const timelineEvents = timelineRes.rows.map((ev) => ({
+      ...ev,
+      _data: typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data || {},
+    }));
+
+    const dirByPeriod = new Map<number, AttackDirection>();
+    for (const d of dirRes.rows) {
+      dirByPeriod.set(
+        Number(d.period),
+        d.attack_dir === "right_to_left" ? "right_to_left" : "left_to_right"
+      );
+    }
+
+    // 4. Pre-fetch existing client_op_ids in this club for idempotency / conflict checks
+    const allOpIds = body.events.map((e) => e?.client_op_id).filter(Boolean);
+    const existingByOpId = new Map<string, any>();
+    if (allOpIds.length > 0) {
+      const exRes = await c.query(
+        `SELECT DISTINCT ON (a.client_op_id)
+                a.id, a.client_op_id, a.pass_id, ar.id AS revision_id, ar.period_ms, ar.period
+           FROM annotation a
+           LEFT JOIN annotation_revision ar ON ar.annotation_id = a.id
+          WHERE a.club_id = $1 AND a.client_op_id = ANY($2::text[])
+          ORDER BY a.client_op_id, ar.rev DESC NULLS LAST`,
+        [clubId, allOpIds]
+      );
+      for (const row of exRes.rows) {
+        existingByOpId.set(String(row.client_op_id), row);
+      }
+    }
+
+    const taxData = getTaxonomyData();
+    const valueSets = taxData.value_sets || {};
+
+    // 5. Validate ALL events before inserting anything (atomic batch)
+    type PreparedEvent = {
+      index: number;
+      idempotent?: { annotation_id: number; revision_id: number; period_ms: number | null; period: number | null };
+      client_op_id: string;
+      kind: string;
+      term_code: string;
+      side: "own" | "opp";
+      video_ms: number;
+      video_end_ms: number | null;
+      activePeriod: number;
+      derivedPeriodMs: number | null;
+      qualifiersOut: Record<string, any>;
+      participantsOut: Record<string, any>;
+      links: any[];
+      contextOut: Record<string, any>;
+      location_state: string;
+      canonX: number | null;
+      canonY: number | null;
+      canonEndX: number | null;
+      canonEndY: number | null;
+      note: string | null;
+    };
+
+    const prepared: PreparedEvent[] = [];
+    const seenInBatch = new Map<string, number>();
+
+    for (let i = 0; i < body.events.length; i++) {
+      const ev = body.events[i];
+      if (!ev || !ev.client_op_id || !ev.term_code || !ev.side || ev.video_ms === undefined) {
+        return {
+          status: 400,
+          error: "invalid_request",
+          error_ar: `بيانات الحدث رقم ${i} غير كاملة`,
+        };
+      }
+
+      // Idempotency against DB
+      const existing = existingByOpId.get(ev.client_op_id);
+      if (existing) {
+        if (Number(existing.pass_id) !== Number(pass.id)) {
+          return {
+            status: 409,
+            error: "client_op_id_conflict",
+            error_ar: "معرف العملية مستخدم في وسم آخر",
+          };
+        }
+        prepared.push({
+          index: i,
+          idempotent: {
+            annotation_id: Number(existing.id),
+            revision_id: Number(existing.revision_id),
+            period_ms: existing.period_ms !== null ? Number(existing.period_ms) : null,
+            period: existing.period !== null ? Number(existing.period) : null,
+          },
+          client_op_id: ev.client_op_id,
+          kind: "event",
+          term_code: ev.term_code,
+          side: ev.side,
+          video_ms: ev.video_ms,
+          video_end_ms: null,
+          activePeriod: 1,
+          derivedPeriodMs: null,
+          qualifiersOut: {},
+          participantsOut: {},
+          links: [],
+          contextOut: {},
+          location_state: "entered",
+          canonX: null,
+          canonY: null,
+          canonEndX: null,
+          canonEndY: null,
+          note: null,
+        });
+        continue;
+      }
+
+      // Deduplicate repeated client_op_id inside the same batch
+      if (seenInBatch.has(ev.client_op_id)) {
+        continue;
+      }
+
+      // a. Video duration check
+      if (mediaDurationMs !== null && ev.video_ms > mediaDurationMs) {
+        return {
+          status: 400,
+          error: "capture_after_video_end",
+          error_ar: "وقت الالتقاط بعد نهاية الفيديو",
+        };
+      }
+
+      // b. Exclusion check
+      for (const ex of exclusions) {
+        if (ev.video_ms >= ex.start && ev.video_ms <= ex.end) {
+          return {
+            status: 400,
+            error: "inside_exclusion",
+            error_ar: "وقت الالتقاط يقع ضمن استبعاد أو إعادة عرض",
+          };
+        }
+      }
+
+      // Derive period & period_ms
+      const derivedPeriodMs = derive(ev.video_ms, anchors);
+      let activePeriod = 1;
+      const latestAnchor = [...anchors].reverse().find((a) => Number(a.video_ms) <= ev.video_ms);
+      if (latestAnchor) activePeriod = Number(latestAnchor.period);
+
+      // c & d. Player in lineup + on pitch at moment
+      const playerKey = ev.player_key || (ev.participants?.actor ? String(ev.participants.actor) : undefined);
+      const shirt = ev.shirt;
+      if (playerKey || shirt !== undefined) {
+        const sideBucket = lineupBySide[ev.side];
+        const pRow =
+          (playerKey ? sideBucket?.byKey.get(playerKey) : undefined) ||
+          (shirt !== undefined ? sideBucket?.byShirt.get(Number(shirt)) : undefined);
+        if (!pRow) {
+          return {
+            status: 400,
+            error: "player_not_in_lineup",
+            error_ar: "اللاعب غير مسجل في تشكيلة الفريق",
+          };
+        }
+
+        let onPitch = pRow.starter === true;
+        for (const tev of timelineEvents) {
+          const evData = tev._data;
+          const hasVideoMs = evData.video_ms !== undefined && evData.video_ms !== null;
+          const applies = hasVideoMs
+            ? Number(evData.video_ms) <= ev.video_ms
+            : derivedPeriodMs !== null &&
+              (Number(tev.period) < activePeriod ||
+                (Number(tev.period) === activePeriod && Number(tev.period_ms) <= derivedPeriodMs));
+          if (!applies) continue;
+
+          if (tev.event_code === "substitution") {
+            const offKey = String(evData.player_off || evData.off || "");
+            const onKey = String(evData.player_on || evData.on || "");
+            if (offKey === pRow.player_key || offKey === String(pRow.shirt)) onPitch = false;
+            if (onKey === pRow.player_key || onKey === String(pRow.shirt)) onPitch = true;
+          } else if (tev.event_code === "red_card" || tev.event_code === "second_yellow") {
+            const carded = String(evData.player || evData.player_key || evData.shirt || "");
+            if (carded === pRow.player_key || carded === String(pRow.shirt)) onPitch = false;
+          }
+        }
+        if (!onPitch) {
+          return {
+            status: 400,
+            error: "player_not_on_pitch",
+            error_ar: "اللاعب ليس في الملعب في هذه اللحظة",
+          };
+        }
+      }
+
+      // e. Taxonomy term, required fields, value_sets
+      const termSpec = taxData.terms?.[ev.term_code];
+      if (!termSpec) {
+        return {
+          status: 400,
+          error: "invalid_term_code",
+          error_ar: `المصطلح '${ev.term_code}' غير معرف`,
+        };
+      }
+      if (Array.isArray(termSpec.required)) {
+        const q = ev.qualifiers || {};
+        const p = ev.participants || {};
+        for (const reqField of termSpec.required) {
+          let val: unknown;
+          if (reqField.startsWith("participant:")) {
+            const roleName = reqField.slice("participant:".length);
+            val = p[roleName] !== undefined ? p[roleName] : p[reqField];
+          } else {
+            val =
+              q[reqField] !== undefined
+                ? q[reqField]
+                : p[reqField] !== undefined
+                ? p[reqField]
+                : (ev as any)[reqField];
+          }
+          if (val === undefined || val === null || val === "") {
+            return {
+              status: 400,
+              error: "missing_required_field",
+              error_ar: `الحقل المطلوب '${reqField}' مفقود للمصطلح '${ev.term_code}'`,
+            };
+          }
+        }
+      }
+
+      const allowedMap = termSpec.allowed_values || {};
+      const qInput = ev.qualifiers || {};
+      for (const [fieldName, val] of Object.entries(qInput)) {
+        if (val === undefined || val === null) continue;
+        const allowedList =
+          allowedMap[fieldName] ??
+          valueSets[`${ev.term_code}.${fieldName}`] ??
+          valueSets[fieldName];
+        if (Array.isArray(allowedList) && !allowedList.includes(val)) {
+          return {
+            status: 400,
+            error: "invalid_field_value",
+            error_ar: `قيمة غير صالحة '${val}' للحقل '${fieldName}'`,
+          };
+        }
+      }
+
+      // Pass defaults & receiver derivation
+      const qualifiersOut: Record<string, any> = { ...(ev.qualifiers || {}) };
+      const participantsOut: Record<string, any> = { ...(ev.participants || {}) };
+      if (ev.term_code === "pass") {
+        if (qualifiersOut.height === undefined) qualifiersOut.height = "ground";
+        if (qualifiersOut.restart === undefined) qualifiersOut.restart = "none";
+        if (qualifiersOut.outcome === "completed") {
+          if (participantsOut.intended_recipient !== undefined && participantsOut.receiver === undefined) {
+            participantsOut.receiver = participantsOut.intended_recipient;
+          }
+        } else {
+          delete participantsOut.receiver;
+        }
+      }
+
+      const kind = ev.kind || (termSpec?.kind === "interval" ? "interval" : "event");
+
+      // D-32 canonical coordinate recomputation
+      let canonX = ev.x ?? null;
+      let canonY = ev.y ?? null;
+      let canonEndX = ev.end_x ?? null;
+      let canonEndY = ev.end_y ?? null;
+      const contextOut: Record<string, any> = { ...(ev.context || {}) };
+      if (contextOut.entry_frame === "diagram" && (canonX !== null || canonEndX !== null)) {
+        const attackDir: AttackDirection = dirByPeriod.get(activePeriod) ?? "left_to_right";
+        if (canonX !== null && canonY !== null) {
+          const pt = toCanon(Number(canonX), Number(canonY), attackDir, ev.side);
+          canonX = pt.x;
+          canonY = pt.y;
+        }
+        if (canonEndX !== null && canonEndY !== null) {
+          const endPt = toCanon(Number(canonEndX), Number(canonEndY), attackDir, ev.side);
+          canonEndX = endPt.x;
+          canonEndY = endPt.y;
+        }
+        contextOut.coords_version = COORDS_VERSION;
+        contextOut.attack_dir = attackDir;
+      }
+
+      seenInBatch.set(ev.client_op_id, prepared.length);
+      prepared.push({
+        index: i,
+        client_op_id: ev.client_op_id,
+        kind,
+        term_code: ev.term_code,
+        side: ev.side,
+        video_ms: ev.video_ms,
+        video_end_ms: ev.video_end_ms || null,
+        activePeriod,
+        derivedPeriodMs,
+        qualifiersOut,
+        participantsOut,
+        links: ev.links || [],
+        contextOut,
+        location_state: ev.location_state || "entered",
+        canonX,
+        canonY,
+        canonEndX,
+        canonEndY,
+        note: ev.note || null,
+      });
+    }
+
+    // 6. Bulk-insert new annotations & rev 1 revisions in a single transaction
+    const toInsert = prepared.filter((p) => !p.idempotent);
+    const insertedMap = new Map<string, { annotation_id: number; revision_id: number; period_ms: number | null; period: number }>();
+
+    if (toInsert.length > 0) {
+      const annRes = await c.query(
+        `INSERT INTO annotation (club_id, match_id, kind, origin, pass_id, created_by, client_op_id)
+         SELECT $1, $2, u.kind, 'human', $3, $4, u.client_op_id
+           FROM UNNEST($5::text[], $6::text[]) AS u(kind, client_op_id)
+         ON CONFLICT (club_id, client_op_id) DO NOTHING
+         RETURNING id, client_op_id`,
+        [
+          clubId,
+          pass.match_id,
+          pass.id,
+          userId,
+          toInsert.map((p) => p.kind),
+          toInsert.map((p) => p.client_op_id),
+        ]
+      );
+
+      const annIdByOpId = new Map<string, number>();
+      for (const row of annRes.rows) {
+        annIdByOpId.set(String(row.client_op_id), Number(row.id));
+      }
+
+      const newlyInserted = toInsert.filter((p) => annIdByOpId.has(p.client_op_id));
+      if (newlyInserted.length > 0) {
+        const revRes = await c.query(
+          `INSERT INTO annotation_revision (
+             annotation_id, rev, state, video_ms, video_end_ms, period, period_ms,
+             term_code, side, qualifiers, participants, links, context,
+             location_state, x, y, end_x, end_y, note, created_by
+           )
+           SELECT u.ann_id, 1, 'active', u.video_ms, u.video_end_ms, u.period, u.period_ms,
+                  u.term_code, u.side, u.qualifiers, u.participants, u.links, u.context,
+                  u.location_state, u.x, u.y, u.end_x, u.end_y, u.note, $1
+             FROM UNNEST(
+               $2::bigint[],
+               $3::bigint[],
+               $4::bigint[],
+               $5::int[],
+               $6::bigint[],
+               $7::text[],
+               $8::text[],
+               $9::jsonb[],
+               $10::jsonb[],
+               $11::jsonb[],
+               $12::jsonb[],
+               $13::text[],
+               $14::double precision[],
+               $15::double precision[],
+               $16::double precision[],
+               $17::double precision[],
+               $18::text[]
+             ) AS u(
+               ann_id, video_ms, video_end_ms, period, period_ms,
+               term_code, side, qualifiers, participants, links, context,
+               location_state, x, y, end_x, end_y, note
+             )
+           RETURNING id, annotation_id`,
+          [
+            userId,
+            newlyInserted.map((p) => annIdByOpId.get(p.client_op_id)!),
+            newlyInserted.map((p) => p.video_ms),
+            newlyInserted.map((p) => p.video_end_ms),
+            newlyInserted.map((p) => p.activePeriod),
+            newlyInserted.map((p) => p.derivedPeriodMs),
+            newlyInserted.map((p) => p.term_code),
+            newlyInserted.map((p) => p.side),
+            newlyInserted.map((p) => JSON.stringify(p.qualifiersOut)),
+            newlyInserted.map((p) => JSON.stringify(p.participantsOut)),
+            newlyInserted.map((p) => JSON.stringify(p.links)),
+            newlyInserted.map((p) => JSON.stringify(p.contextOut)),
+            newlyInserted.map((p) => p.location_state),
+            newlyInserted.map((p) => p.canonX),
+            newlyInserted.map((p) => p.canonY),
+            newlyInserted.map((p) => p.canonEndX),
+            newlyInserted.map((p) => p.canonEndY),
+            newlyInserted.map((p) => p.note),
+          ]
+        );
+
+        const revIdByAnnId = new Map<number, number>();
+        for (const r of revRes.rows) {
+          revIdByAnnId.set(Number(r.annotation_id), Number(r.id));
+        }
+        for (const p of newlyInserted) {
+          const annId = annIdByOpId.get(p.client_op_id)!;
+          insertedMap.set(p.client_op_id, {
+            annotation_id: annId,
+            revision_id: revIdByAnnId.get(annId)!,
+            period_ms: p.derivedPeriodMs,
+            period: p.activePeriod,
+          });
+        }
+
+        await auditLog(c, userId, clubId, "ANNOTATE_BATCH", "tagging_pass", pass.id);
+      }
+    }
+
+    // Assemble ordered results
+    const results = prepared.map((p) => {
+      if (p.idempotent) {
+        return {
+          client_op_id: p.client_op_id,
+          idempotent: true,
+          ...p.idempotent,
+        };
+      }
+      const ins = insertedMap.get(p.client_op_id);
+      return {
+        client_op_id: p.client_op_id,
+        idempotent: false,
+        annotation_id: ins?.annotation_id ?? null,
+        revision_id: ins?.revision_id ?? null,
+        period_ms: ins?.period_ms ?? null,
+        period: ins?.period ?? null,
+      };
+    });
+
+    return {
+      status: 200,
+      data: {
+        success: true,
+        inserted: insertedMap.size,
+        idempotent_count: results.filter((r) => r.idempotent).length,
+        results,
+      },
+    };
+  });
+}
+
 /**
  * revise (TG-06): Creates a new revision for an existing annotation.
  * Checks expected_rev (409 on mismatch), enforces immutable term_code, requires reason.

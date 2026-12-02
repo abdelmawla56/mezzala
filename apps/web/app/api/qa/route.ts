@@ -28,6 +28,7 @@ import {
   postQaFreeze,
   postQaPolicyPropose,
   postQaPolicySign,
+  postQaRun,
 } from "../../../lib/qa/store.ts";
 
 /**
@@ -70,7 +71,7 @@ const POST_ROLES: Record<string, Role[]> = {
   freeze: ["qa_lead"],
   policy_propose: ["qa_lead", "admin"],
   policy_sign: ["qa_lead", "admin"],
-  run: ["annotator", "qa_lead", "analyst", "admin"],
+  run: ["qa_lead", "analyst", "admin"],
 };
 
 function parseOptionalPositiveInt(raw: string | null): { value?: number; invalid?: boolean } {
@@ -161,8 +162,14 @@ export const GET = wrapRoute(null, async ({ op, club, user, searchParams }) => {
     }
 
     case "run": {
-      const runId = Number(searchParams.get("run_id") || searchParams.get("id"));
-      result = await getQaRun(club, runId);
+      const runParam = searchParams.get("run_id") ?? searchParams.get("id");
+      const matchParam = searchParams.get("match_id") ?? searchParams.get("match");
+      const parsedRun = parseOptionalPositiveInt(runParam);
+      const parsedMatch = parseOptionalPositiveInt(matchParam);
+      if (parsedRun.invalid || parsedMatch.invalid) {
+        return apiError("invalid_request", 400, "معرف التشغيل أو المباراة غير صالح");
+      }
+      result = await getQaRun(club, parsedRun.value, parsedMatch.value);
       break;
     }
 
@@ -194,15 +201,6 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
   // Bulk accept is AI-only (Phase 4b-1 rejects any bulk parameter with 400)
   if (body && body.bulk !== undefined && body.bulk !== false) {
     return apiError("bulk_ai_only", 400, "الموافقة الجماعية متاحة لنتائج الذكاء الاصطناعي فقط");
-  }
-
-  if (op === "run") {
-    return apiError(
-      "not_implemented",
-      501,
-      "تشغيل التحليل يتطلب تحديد محرك التحليل (Analysis Engine) وسيتم تفعيله لاحقاً",
-      { op, club }
-    );
   }
 
   let result;
@@ -239,6 +237,9 @@ export const POST = wrapRoute(null, async ({ op, club, user, body }) => {
       break;
     case "policy_sign":
       result = await postQaPolicySign(club, user.id, user.role, body || {});
+      break;
+    case "run":
+      result = await postQaRun(club, user.id, user.role, body || {});
       break;
     default:
       return apiError("not_implemented", 501, `العملية ${op} غير منفذة بعد`, { op, club });

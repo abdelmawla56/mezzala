@@ -627,9 +627,9 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
     });
   });
 
-  // ── 6. Phase 4a/4b-1 POST Stub Refusal for Engine-Dependent `run` ──────
-  describe("6. POST /api/qa op=run Returns 501", () => {
-    it("POST /api/qa with op=run returns 501 not_implemented", async () => {
+  // ── 6. Native Analysis Engine POST /api/qa op=run ──────
+  describe("6. POST /api/qa op=run Enforces Frozen Snapshot Prerequisite", () => {
+    it("POST /api/qa with op=run returns 404 snapshot_not_found when match has no frozen snapshot", async () => {
       const req = new Request("http://localhost:3601/api/qa", {
         method: "POST",
         headers: {
@@ -641,9 +641,9 @@ describe("Phase 4a: /api/qa Operations Specification Compliance (Pack §4.2, Tab
       });
 
       const res = await POST(req);
-      expect(res.status).toBe(501);
+      expect(res.status).toBe(404);
       const data = await res.json();
-      expect(data.error).toBe("not_implemented");
+      expect(data.error).toBe("snapshot_not_found");
       expect(data.error_ar).toBeDefined();
     });
   });

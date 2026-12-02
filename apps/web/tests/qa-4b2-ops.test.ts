@@ -368,11 +368,11 @@ describe("Phase 4b-2: /api/qa POST Role Matrix & Ops", () => {
       }
     }
 
-    // run stays 501 for allowed roles, 403 for others
+    // run is allowed for qa_lead, analyst, admin (400 on empty payload), 403 for others
     for (const role of ROLES) {
       const res = await callPost(role, "run", {});
-      if (["annotator", "qa_lead", "analyst", "admin"].includes(role)) {
-        expect(res.status).toBe(501);
+      if (["qa_lead", "analyst", "admin"].includes(role)) {
+        expect(res.status).toBe(400);
       } else {
         expect(res.status).toBe(403);
       }
